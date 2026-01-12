@@ -12,6 +12,9 @@ OPNsense plugin for FreeVRRPd - an RFC 2338 compliant VRRP implementation.
 - VRID dependencies
 - NIC health monitoring
 - CARP conflict detection
+- VIP migration wizard (setup/teardown)
+- Automatic firewall rule creation for VRRP interfaces
+- Native OPNsense interface registration (ngeth interfaces)
 
 ## Requirements
 
@@ -31,6 +34,7 @@ pkg add os-freevrrpd-1.0.pkg
 ```bash
 # Copy plugin files
 cp -r src/opnsense/* /usr/local/opnsense/
+cp -r src/etc/* /usr/local/etc/
 cp -r src/usr/* /usr/
 
 # Install bundled freevrrpd
@@ -62,6 +66,46 @@ Access via **Services > FreeVRRPd** in the OPNsense web UI.
 | Master/Backup Scripts | Scripts to run on state transitions |
 | VRID Dependencies | Linked VRIDs that fail over together |
 
+### VIP Migration Wizard
+
+The plugin includes setup and teardown wizards to simplify VIP migration without locking yourself out.
+
+**Setup Wizard** (Convert Interface IP to VIP):
+1. Select the source interface (e.g., LAN)
+2. Enter the new IP for the interface
+3. Configure VRRP settings (VRID, priority, password)
+4. Apply - the wizard atomically:
+   - Creates a VRRP group with the current interface IP as VIP
+   - Changes the interface IP to the new address
+   - Starts VRRP service
+   - Creates firewall rules for the VRRP interface
+
+**Teardown Wizard** (Remove VIP and Assign to Interface):
+1. Select the VRRP group to remove
+2. Select the target interface
+3. Apply - the wizard atomically:
+   - Removes firewall rules for the VRRP interface
+   - Stops VRRP for this VRID
+   - Assigns the VIP address to the target interface
+
+**Note:** Console access is recommended during migration in case connectivity is lost.
+
+### Firewall Rules
+
+When a VRRP group is created (either manually with "Allow VIP Traffic" enabled or via the setup wizard), the plugin creates top-level firewall rules for the ngeth interface:
+- IPv4 pass rule: Allow traffic from VRRP network to any
+- IPv6 pass rule: Allow traffic from VRRP network to any
+
+These rules appear under **Firewall > Rules > [VRRP interface]** and can be modified or deleted like any other firewall rule.
+
+### Interface Registration
+
+VRRP interfaces (ngeth0, ngeth1, etc.) are automatically registered with OPNsense and appear in:
+- **Interfaces > Assignments** (available for assignment)
+- **Firewall > Rules** (for per-interface rules)
+
+Interfaces are named "VRRP{serverid}" based on their VRID server ID.
+
 ## API
 
 All endpoints require API key authentication.
@@ -88,6 +132,14 @@ POST /api/freevrrpd/service/reconfigure
 GET  /api/freevrrpd/service/status
 ```
 
+### Wizard
+```
+GET  /api/freevrrpd/wizard/getInterfaces     # List interfaces with current IPs
+GET  /api/freevrrpd/wizard/getVrids          # List VRRP groups for selection
+POST /api/freevrrpd/wizard/convertToVip      # Setup wizard action
+POST /api/freevrrpd/wizard/convertFromVip    # Teardown wizard action
+```
+
 ## CARP Conflict
 
 VRRP and CARP both manage virtual IPs and will conflict if run simultaneously. By default, the plugin blocks service start if CARP VIPs are detected. Disable "Check CARP Conflict" only if you understand the implications.
@@ -98,6 +150,20 @@ FreeVRRPd requires netgraph modules which are loaded automatically on service st
 - ng_ether
 - ng_bridge
 - ng_eiface
+
+## Architecture
+
+The plugin integrates with OPNsense via:
+
+- **MVC Framework**: Controllers, models, and views under `/usr/local/opnsense/mvc/`
+- **Configd Actions**: Service control via `/usr/local/opnsense/service/conf/actions.d/`
+- **Plugin Hooks**: `/usr/local/etc/inc/plugins.inc.d/freevrrpd.inc` provides:
+  - `freevrrpd_devices()` - Register ngeth device pattern
+  - `freevrrpd_interfaces()` - Enumerate ngeth interfaces for assignment
+  - `freevrrpd_services()` - Register service for status/control
+  - `freevrrpd_syslog()` - Configure syslog facility
+  - `freevrrpd_create_firewall_rules()` - Create top-level firewall rules
+  - `freevrrpd_delete_firewall_rules()` - Remove firewall rules
 
 ## Interoperability
 
