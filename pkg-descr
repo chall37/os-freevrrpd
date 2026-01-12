@@ -1,0 +1,17 @@
+FreeVRRPd plugin for OPNsense
+
+This plugin provides RFC 2338 compliant VRRP (Virtual Router Redundancy
+Protocol) functionality using the FreeVRRPd daemon. It enables router
+failover with virtual IP addresses and is compatible with other VRRP
+implementations such as MikroTik RouterOS.
+
+Features:
+- Multiple VRRP groups (VRIDs)
+- VLAN interface support
+- Plain text password authentication
+- Gratuitous ARP on failover
+- Master/backup transition scripts
+- VRID dependencies
+- NIC health monitoring
+
+WWW: https://freevrrpd.sourceforge.net/

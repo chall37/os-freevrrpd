@@ -1,0 +1,10 @@
+<acl>
+    <page-services-freevrrpd>
+        <name>WebCfg - Services: FreeVRRPd</name>
+        <description>Allow access to the FreeVRRPd VRRP service configuration</description>
+        <patterns>
+            <pattern>ui/freevrrpd/*</pattern>
+            <pattern>api/freevrrpd/*</pattern>
+        </patterns>
+    </page-services-freevrrpd>
+</acl>

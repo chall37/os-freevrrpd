@@ -1,0 +1,7 @@
+#!/bin/sh
+
+# Stop service if running
+/usr/local/sbin/configctl freevrrpd stop 2>/dev/null || true
+
+# Remove bundled freevrrpd package
+/usr/sbin/pkg delete -y freevrrpd 2>/dev/null || true

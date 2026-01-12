@@ -1,0 +1,6 @@
+#!/bin/sh
+
+# Install bundled freevrrpd package
+if [ -f /usr/local/share/freevrrpd/freevrrpd.pkg ]; then
+    /usr/sbin/pkg add -f /usr/local/share/freevrrpd/freevrrpd.pkg
+fi
