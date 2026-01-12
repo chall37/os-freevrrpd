@@ -128,16 +128,59 @@ function freevrrpd_configure_device($device)
 }
 
 /**
+ * Find or create an interface assignment for a device
+ * OPNsense firewall rules need interface assignment keys, not device names
+ * @param object $configObj config object
+ * @param string $device device name (e.g., 'ngeth0')
+ * @param string $descr description for the interface
+ * @return string|null assignment key (e.g., 'vrrp1') or null on failure
+ */
+function freevrrpd_get_or_create_interface_assignment($configObj, $device, $descr)
+{
+    // Check if already assigned
+    if (isset($configObj->interfaces)) {
+        foreach ($configObj->interfaces->children() as $key => $iface) {
+            if ((string)$iface->if === $device) {
+                return $key;
+            }
+        }
+    }
+
+    // Find next available vrrpN key
+    $num = 1;
+    while (isset($configObj->interfaces->{"vrrp{$num}"})) {
+        $num++;
+    }
+    $key = "vrrp{$num}";
+
+    // Create interface assignment
+    $iface = $configObj->interfaces->addChild($key);
+    $iface->addChild('if', $device);
+    $iface->addChild('descr', $descr);
+    $iface->addChild('enable', '1');
+    $iface->addChild('ipaddr', '');  // IP managed by freevrrpd, not OPNsense
+
+    return $key;
+}
+
+/**
  * Create visible firewall rules for a VRRP interface (legacy/top-level rules)
  * Called when VRID is created/enabled
- * @param string $interface OPNsense interface identifier (e.g., 'ngeth0')
+ * @param string $device device name (e.g., 'ngeth0')
  * @param string $vridServerid VRID server ID for description
  * @return bool success
  */
-function freevrrpd_create_firewall_rules($interface, $vridServerid)
+function freevrrpd_create_firewall_rules($device, $vridServerid)
 {
     $config = \OPNsense\Core\Config::getInstance();
     $configObj = $config->object();
+
+    // Get or create interface assignment for this device
+    $descr = "VRRP{$vridServerid}";
+    $ifkey = freevrrpd_get_or_create_interface_assignment($configObj, $device, $descr);
+    if ($ifkey === null) {
+        return false;
+    }
 
     // Ensure filter section exists
     if (!isset($configObj->filter)) {
@@ -147,9 +190,10 @@ function freevrrpd_create_firewall_rules($interface, $vridServerid)
     // Check if rules already exist for this interface
     if (isset($configObj->filter->rule)) {
         foreach ($configObj->filter->rule as $rule) {
-            if ((string)$rule->interface === $interface &&
+            if ((string)$rule->interface === $ifkey &&
                 strpos((string)$rule->descr, 'VRRP') !== false) {
                 // Rules already exist
+                $config->save();  // Save interface assignment if new
                 return true;
             }
         }
@@ -160,9 +204,9 @@ function freevrrpd_create_firewall_rules($interface, $vridServerid)
     $rule4->addChild('type', 'pass');
     $rule4->addChild('ipprotocol', 'inet');
     $rule4->addChild('descr', "Default allow VRRP{$vridServerid} to any rule");
-    $rule4->addChild('interface', $interface);
+    $rule4->addChild('interface', $ifkey);
     $source4 = $rule4->addChild('source');
-    $source4->addChild('network', $interface);
+    $source4->addChild('network', $ifkey);
     $dest4 = $rule4->addChild('destination');
     $dest4->addChild('any');
 
@@ -171,9 +215,9 @@ function freevrrpd_create_firewall_rules($interface, $vridServerid)
     $rule6->addChild('type', 'pass');
     $rule6->addChild('ipprotocol', 'inet6');
     $rule6->addChild('descr', "Default allow VRRP{$vridServerid} IPv6 to any rule");
-    $rule6->addChild('interface', $interface);
+    $rule6->addChild('interface', $ifkey);
     $source6 = $rule6->addChild('source');
-    $source6->addChild('network', $interface);
+    $source6->addChild('network', $ifkey);
     $dest6 = $rule6->addChild('destination');
     $dest6->addChild('any');
 
@@ -182,40 +226,54 @@ function freevrrpd_create_firewall_rules($interface, $vridServerid)
 }
 
 /**
- * Delete firewall rules for a VRRP interface (legacy/top-level rules)
- * @param string $interface interface identifier
+ * Delete firewall rules and interface assignment for a VRRP device
+ * @param string $device device name (e.g., 'ngeth0')
  * @return bool success
  */
-function freevrrpd_delete_firewall_rules($interface)
+function freevrrpd_delete_firewall_rules($device)
 {
     $config = \OPNsense\Core\Config::getInstance();
     $configObj = $config->object();
 
-    if (!isset($configObj->filter) || !isset($configObj->filter->rule)) {
+    // Find the interface assignment key for this device
+    $ifkey = null;
+    if (isset($configObj->interfaces)) {
+        foreach ($configObj->interfaces->children() as $key => $iface) {
+            if ((string)$iface->if === $device) {
+                $ifkey = $key;
+                break;
+            }
+        }
+    }
+
+    // If no assignment found, nothing to delete
+    if ($ifkey === null) {
         return true;
     }
 
-    // Find and remove rules for this interface
-    $toRemove = [];
-    $index = 0;
-    foreach ($configObj->filter->rule as $rule) {
-        if ((string)$rule->interface === $interface &&
-            strpos((string)$rule->descr, 'VRRP') !== false) {
-            $toRemove[] = $index;
+    // Delete firewall rules for this interface
+    if (isset($configObj->filter) && isset($configObj->filter->rule)) {
+        $toRemove = [];
+        $index = 0;
+        foreach ($configObj->filter->rule as $rule) {
+            if ((string)$rule->interface === $ifkey &&
+                strpos((string)$rule->descr, 'VRRP') !== false) {
+                $toRemove[] = $index;
+            }
+            $index++;
         }
-        $index++;
+
+        // Remove in reverse order to preserve indices
+        rsort($toRemove);
+        foreach ($toRemove as $idx) {
+            unset($configObj->filter->rule[$idx]);
+        }
     }
 
-    // Remove in reverse order to preserve indices
-    rsort($toRemove);
-    foreach ($toRemove as $idx) {
-        unset($configObj->filter->rule[$idx]);
-    }
+    // Delete the interface assignment
+    unset($configObj->interfaces->$ifkey);
 
-    if (!empty($toRemove)) {
-        $config->save();
-    }
-
+    $config->save();
     return true;
 }
 

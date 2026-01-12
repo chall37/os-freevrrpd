@@ -44,6 +44,24 @@ pkg add -f /usr/local/share/freevrrpd/freevrrpd.pkg
 service configd restart
 ```
 
+## Post-Installation Verification
+
+After installation, verify everything is in place:
+
+```bash
+# 1. Verify plugin hook file exists
+ls /usr/local/etc/inc/plugins.inc.d/freevrrpd.inc
+
+# 2. Verify service registration
+pluginctl -s | grep freevrrpd
+
+# 3. Check configd actions
+configctl freevrrpd status
+
+# 4. Verify UI is accessible
+# Navigate to Services > FreeVRRPd in web interface
+```
+
 ## Configuration
 
 Access via **Services > FreeVRRPd** in the OPNsense web UI.
@@ -89,6 +107,9 @@ The plugin includes setup and teardown wizards to simplify VIP migration without
    - Assigns the VIP address to the target interface
 
 **Note:** Console access is recommended during migration in case connectivity is lost.
+
+**DHCP Gateway Warning:** When using the wizard to migrate an interface IP to a VIP, DHCP will continue advertising the interface's new IP as the gateway (not the VIP). If you need clients to use the VIP as their gateway, manually update the DHCP configuration after running the wizard:
+- Services > DHCPv4 > [Interface] > Gateway: Set to VIP address
 
 ### Firewall Rules
 
@@ -157,6 +178,7 @@ The plugin integrates with OPNsense via:
 
 - **MVC Framework**: Controllers, models, and views under `/usr/local/opnsense/mvc/`
 - **Configd Actions**: Service control via `/usr/local/opnsense/service/conf/actions.d/`
+- **Cleanup Script**: `/usr/local/opnsense/scripts/OPNsense/Freevrrpd/cleanup.sh` handles netgraph state recovery
 - **Plugin Hooks**: `/usr/local/etc/inc/plugins.inc.d/freevrrpd.inc` provides:
   - `freevrrpd_devices()` - Register ngeth device pattern
   - `freevrrpd_interfaces()` - Enumerate ngeth interfaces for assignment
@@ -164,6 +186,54 @@ The plugin integrates with OPNsense via:
   - `freevrrpd_syslog()` - Configure syslog facility
   - `freevrrpd_create_firewall_rules()` - Create top-level firewall rules
   - `freevrrpd_delete_firewall_rules()` - Remove firewall rules
+
+## Troubleshooting
+
+### Service Won't Start ("Address already in use")
+
+If freevrrpd fails to start with "cannot create an eiface/ether netgraph interface: Address already in use", stale netgraph state exists from a previous crash:
+
+```bash
+# Clean up stale state
+configctl freevrrpd cleanup
+
+# Then start the service
+configctl freevrrpd start
+```
+
+### Multiple ngeth Interfaces
+
+If you see multiple ngeth interfaces (`ifconfig -l | grep ngeth`), run cleanup:
+
+```bash
+configctl freevrrpd stop
+configctl freevrrpd cleanup
+configctl freevrrpd start
+```
+
+### VIP Not Reachable
+
+1. Check interface assignment exists: Interfaces > Assignments
+2. Check firewall rules exist: Firewall > Rules > [VRRP interface]
+3. Verify rules are loaded: `pfctl -sr | grep -i vrrp`
+4. Temporarily allow all traffic: `echo "pass quick on ngethX all" | pfctl -m -f -`
+
+### freevrrpd at 100% CPU
+
+This typically indicates netgraph state conflict. Stop the service and clean up:
+
+```bash
+pkill -9 freevrrpd
+configctl freevrrpd cleanup
+configctl freevrrpd start
+```
+
+### Logs
+
+Check freevrrpd logs:
+```bash
+tail -f /var/log/system/latest.log | grep -i vrrp
+```
 
 ## Interoperability
 

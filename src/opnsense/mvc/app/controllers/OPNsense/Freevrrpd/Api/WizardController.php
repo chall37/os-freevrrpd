@@ -65,6 +65,104 @@ class WizardController extends ApiControllerBase
     }
 
     /**
+     * Disable DHCP on physical interface so ngeth (VIP) handles it
+     * @param string $interface OPNsense interface name (e.g., 'lan')
+     * @return array ['success' => bool, 'message' => string, 'action' => string]
+     */
+    private function disableDhcpOnInterface($interface)
+    {
+        $dnsmasq = new \OPNsense\Dnsmasq\Dnsmasq();
+
+        // Check 1: Is dnsmasq enabled?
+        if ((string)$dnsmasq->enable !== '1') {
+            return [
+                'success' => true,
+                'message' => 'Dnsmasq not enabled - DHCP not modified',
+                'action' => 'skipped'
+            ];
+        }
+
+        // Check 2: Is DHCP configured on this interface?
+        $hasDhcp = false;
+        foreach ($dnsmasq->dhcp_ranges->iterateItems() as $range) {
+            if ((string)$range->interface === $interface) {
+                $hasDhcp = true;
+                break;
+            }
+        }
+        if (!$hasDhcp) {
+            return [
+                'success' => true,
+                'message' => "No DHCP range on {$interface} - not modified",
+                'action' => 'skipped'
+            ];
+        }
+
+        // Check 3: Already in no_interface list?
+        $currentNoIf = (string)$dnsmasq->dhcp->no_interface;
+        $noIfList = !empty($currentNoIf) ? explode(',', $currentNoIf) : [];
+        if (in_array($interface, $noIfList)) {
+            return [
+                'success' => true,
+                'message' => "{$interface} already excluded from DHCP",
+                'action' => 'skipped'
+            ];
+        }
+
+        // Add interface to no_interface list
+        $noIfList[] = $interface;
+        $dnsmasq->dhcp->no_interface = implode(',', $noIfList);
+        $dnsmasq->serializeToConfig();
+
+        return [
+            'success' => true,
+            'message' => "DHCP disabled on {$interface} - ngeth will serve DHCP with VIP as gateway",
+            'action' => 'configured'
+        ];
+    }
+
+    /**
+     * Re-enable DHCP on physical interface (remove from no_interface list)
+     * @param string $interface OPNsense interface name
+     * @return array ['success' => bool, 'message' => string, 'action' => string]
+     */
+    private function enableDhcpOnInterface($interface)
+    {
+        $dnsmasq = new \OPNsense\Dnsmasq\Dnsmasq();
+
+        // Get current no_interface list
+        $currentNoIf = (string)$dnsmasq->dhcp->no_interface;
+        if (empty($currentNoIf)) {
+            return [
+                'success' => true,
+                'message' => "{$interface} not in DHCP exclusion list",
+                'action' => 'skipped'
+            ];
+        }
+
+        $noIfList = explode(',', $currentNoIf);
+        $key = array_search($interface, $noIfList);
+        if ($key === false) {
+            return [
+                'success' => true,
+                'message' => "{$interface} not in DHCP exclusion list",
+                'action' => 'skipped'
+            ];
+        }
+
+        // Remove interface from list
+        unset($noIfList[$key]);
+        $dnsmasq->dhcp->no_interface = implode(',', $noIfList);
+        $dnsmasq->serializeToConfig();
+
+        return [
+            'success' => true,
+            'message' => "DHCP re-enabled on {$interface}",
+            'action' => 'removed'
+        ];
+    }
+
+    /**
      * API endpoint to check if an IP is in use
      * @return array check result
      */
@@ -303,13 +401,22 @@ class WizardController extends ApiControllerBase
                 $backend->configdRun("filter reload");
             }
 
+            // Step 7: Configure DHCP to use VIP as gateway
+            $dhcpResult = $this->disableDhcpOnInterface($interface);
+            if ($dhcpResult['action'] === 'configured') {
+                Config::getInstance()->save();
+                $backend->configdRun("template reload OPNsense/Dnsmasq");
+                $backend->configdRun("dnsmasq restart");
+            }
+
             return [
                 'status' => 'ok',
                 'message' => 'Successfully converted interface IP to VRRP VIP',
                 'vridUuid' => $vridUuid,
                 'ngethInterface' => $ngethInterface,
                 'newInterfaceIp' => $newIp . '/' . $newSubnet,
-                'vipAddress' => $originalIp . '/' . $originalSubnet
+                'vipAddress' => $originalIp . '/' . $originalSubnet,
+                'dhcp' => $dhcpResult
             ];
 
         } catch (\Exception $e) {
@@ -464,10 +571,19 @@ class WizardController extends ApiControllerBase
             // Step 6: Reconfigure interface
             $backend->configdRun("interface reconfigure $targetInterface");
 
+            // Step 7: Re-enable DHCP on physical interface
+            $dhcpResult = $this->enableDhcpOnInterface($targetInterface);
+            if ($dhcpResult['action'] === 'removed') {
+                Config::getInstance()->save();
+                $backend->configdRun("template reload OPNsense/Dnsmasq");
+                $backend->configdRun("dnsmasq restart");
+            }
+
             return [
                 'status' => 'ok',
                 'message' => 'Successfully removed VIP and assigned to interface',
-                'newInterfaceIp' => $vipIp . '/' . $vipSubnet
+                'newInterfaceIp' => $vipIp . '/' . $vipSubnet,
+                'dhcp' => $dhcpResult
             ];
 
         } catch (\Exception $e) {
