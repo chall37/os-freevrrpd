@@ -79,6 +79,10 @@
                     <Mask>/^(\d{1,3}(,\s*\d{1,3})*)?$/</Mask>
                     <ValidationMessage>Enter comma-separated VRID numbers</ValidationMessage>
                 </vridsdep>
+                <cloneFirewallRules type="BooleanField">
+                    <Default>1</Default>
+                    <Required>Y</Required>
+                </cloneFirewallRules>
             </vrid>
         </vrids>
     </items>

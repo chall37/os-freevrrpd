@@ -77,12 +77,12 @@
 
         // Load VRIDs for teardown dropdown
         function loadVrids(selectId, callback) {
-            ajaxCall('/api/freevrrpd/settings/searchVrid', {}, function(data, status) {
+            ajaxCall('/api/freevrrpd/wizard/getVrids', {}, function(data, status) {
                 var select = $(selectId);
                 select.empty();
                 select.append('<option value="">{{ lang._("Select VRRP group...") }}</option>');
-                if (data.rows) {
-                    $.each(data.rows, function(idx, vrid) {
+                if (data.vrids) {
+                    $.each(data.vrids, function(idx, vrid) {
                         select.append('<option value="' + vrid.uuid + '" data-address="' + vrid.addresses + '">' +
                             'VRID ' + vrid.serverid + ': ' + vrid.addresses + ' (' + vrid.interface + ')' +
                         '</option>');
@@ -432,17 +432,17 @@
                 <button type="button" class="close" data-dismiss="modal"><span>&times;</span></button>
                 <h4 class="modal-title">{{ lang._('Teardown Wizard: Remove VIP and Assign to Interface') }}</h4>
             </div>
-            <div class="modal-body">
+            <div class="modal-body" style="min-height: 400px;">
                 <div class="alert alert-warning">
                     {{ lang._('This wizard will remove the VRRP virtual IP and assign it to the selected interface as a regular IP address.') }}
                 </div>
-                <div class="form-group">
+                <div class="form-group" style="margin-bottom: 20px;">
                     <label>{{ lang._('VRRP Group to Remove') }}</label>
-                    <select id="wizard_teardown_vrid" class="selectpicker" data-live-search="true" data-width="100%"></select>
+                    <select id="wizard_teardown_vrid" class="selectpicker" data-live-search="true" data-width="100%" data-size="5"></select>
                 </div>
-                <div class="form-group">
+                <div class="form-group" style="margin-bottom: 20px;">
                     <label>{{ lang._('Target Interface (will receive the VIP address)') }}</label>
-                    <select id="wizard_teardown_interface" class="selectpicker" data-live-search="true" data-width="100%"></select>
+                    <select id="wizard_teardown_interface" class="selectpicker" data-live-search="true" data-width="100%" data-size="5"></select>
                 </div>
                 <div id="wizard_teardown_preview"></div>
             </div>

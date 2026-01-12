@@ -79,4 +79,10 @@
         <type>text</type>
         <help>Comma-separated list of VRID numbers this group depends on</help>
     </field>
+    <field>
+        <id>vrid.cloneFirewallRules</id>
+        <label>Allow VIP Traffic</label>
+        <type>checkbox</type>
+        <help>Automatically allow traffic on the VRRP virtual interface. Disable to manually configure firewall rules.</help>
+    </field>
 </form>

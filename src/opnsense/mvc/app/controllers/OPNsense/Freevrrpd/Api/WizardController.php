@@ -41,6 +41,30 @@ class WizardController extends ApiControllerBase
     }
 
     /**
+     * Find the ngeth interface that has a specific VIP address
+     * @param string $vip IP address to find
+     * @return string|null interface name or null if not found
+     */
+    private function findNgethForVip($vip)
+    {
+        $output = [];
+        exec('/sbin/ifconfig -l', $output);
+        if (!empty($output[0])) {
+            foreach (explode(' ', $output[0]) as $ifname) {
+                if (preg_match('/^ngeth\d+$/', $ifname)) {
+                    $ifconfig_output = [];
+                    exec("/sbin/ifconfig {$ifname} 2>/dev/null", $ifconfig_output);
+                    $ifconfig_str = implode("\n", $ifconfig_output);
+                    if (strpos($ifconfig_str, $vip) !== false) {
+                        return $ifname;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * API endpoint to check if an IP is in use
      * @return array check result
      */
@@ -70,6 +94,29 @@ class WizardController extends ApiControllerBase
             'mac' => $result['mac'],
             'warning' => $result['inUse'] ? "IP $ip is already in use on the network (MAC: {$result['mac']})" : null
         ];
+    }
+
+    /**
+     * Get list of configured VRIDs for teardown wizard
+     * @return array vrids data
+     */
+    public function getVridsAction()
+    {
+        $model = new \OPNsense\Freevrrpd\Freevrrpd();
+        $vrids = [];
+
+        foreach ($model->vrids->vrid->iterateItems() as $uuid => $vrid) {
+            $vrids[] = [
+                'uuid' => $uuid,
+                'serverid' => (string)$vrid->serverid,
+                'interface' => (string)$vrid->interface,
+                'addresses' => (string)$vrid->addresses,
+                'description' => (string)$vrid->description,
+                'enabled' => (string)$vrid->enabled
+            ];
+        }
+
+        return ['vrids' => $vrids];
     }
 
     /**
@@ -245,10 +292,22 @@ class WizardController extends ApiControllerBase
             $backend->configdRun("template reload OPNsense/Freevrrpd");
             $backend->configdRun("freevrrpd restart");
 
+            // Step 6: Wait for ngeth interface to be created, then add firewall rules
+            sleep(2); // Give freevrrpd time to create the interface
+            $ngethInterface = $this->findNgethForVip($currentIp);
+            if ($ngethInterface) {
+                // Include the plugin helper functions
+                require_once '/usr/local/etc/inc/plugins.inc.d/freevrrpd.inc';
+                freevrrpd_create_firewall_rules($ngethInterface, (string)$vrid);
+                // Reload firewall to apply new rules
+                $backend->configdRun("filter reload");
+            }
+
             return [
                 'status' => 'ok',
                 'message' => 'Successfully converted interface IP to VRRP VIP',
                 'vridUuid' => $vridUuid,
+                'ngethInterface' => $ngethInterface,
                 'newInterfaceIp' => $newIp . '/' . $newSubnet,
                 'vipAddress' => $originalIp . '/' . $originalSubnet
             ];
@@ -375,24 +434,34 @@ class WizardController extends ApiControllerBase
         $originalIfIp = (string)$ifconfig->ipaddr;
         $originalIfSubnet = (string)$ifconfig->subnet;
 
+        // Find ngeth interface for this VIP before we delete anything
+        $ngethInterface = $this->findNgethForVip($vipIp);
+
         try {
-            // Step 1: Delete VRID
+            // Step 1: Delete firewall rules for this ngeth interface
+            if ($ngethInterface) {
+                require_once '/usr/local/etc/inc/plugins.inc.d/freevrrpd.inc';
+                freevrrpd_delete_firewall_rules($ngethInterface);
+            }
+
+            // Step 2: Delete VRID
             $model->vrids->vrid->del($vridUuid);
             $model->serializeToConfig();
 
-            // Step 2: Change interface IP to VIP address
+            // Step 3: Change interface IP to VIP address
             $ifconfig->ipaddr = $vipIp;
             $ifconfig->subnet = $vipSubnet;
 
-            // Step 3: Save config
+            // Step 4: Save config
             Config::getInstance()->save();
 
-            // Step 4: Reload VRRP (to remove VIP)
+            // Step 5: Reload VRRP (to remove VIP) and firewall
             $backend = new Backend();
             $backend->configdRun("template reload OPNsense/Freevrrpd");
             $backend->configdRun("freevrrpd restart");
+            $backend->configdRun("filter reload");
 
-            // Step 5: Reconfigure interface
+            // Step 6: Reconfigure interface
             $backend->configdRun("interface reconfigure $targetInterface");
 
             return [
