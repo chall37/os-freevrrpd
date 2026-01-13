@@ -2126,6 +2126,29 @@ class WizardController extends ApiControllerBase
 
             // Step 3: interface_reconfigured - Apply the IP removal
             $this->updateStepState($state, 'interface_reconfigured', 'in_progress');
+
+            // CRITICAL: interface_configure only flushes IPs when ipaddr is NOT empty.
+            // Since we set ipaddr to empty/none, we must call interface_reset with the
+            // OLD config first (where ipaddr WAS set) to flush the existing IP.
+            // This mirrors what the UI does in interfaces.php.
+            require_once '/usr/local/etc/inc/interfaces.inc';
+
+            $configObj = Config::getInstance()->object();
+            $realif = (string)$configObj->interfaces->$interface->{'if'};
+            $oldConfig = [
+                'ifcfg' => [
+                    'ipaddr' => $state['before']['interfaceIp'],
+                    'subnet' => $state['before']['interfaceSubnet'],
+                    'realif' => $realif,
+                    'realifv6' => $realif,
+                ],
+                'ppps' => []
+            ];
+
+            // Call interface_reset with old config and suspend=false to flush the IP
+            interface_reset($interface, $oldConfig, false);
+
+            // Now apply the new config via configd
             $cmdResult = $this->reconfigureInterface($backend, $interface);
             if (!$cmdResult['okToContinue']) {
                 throw new \RuntimeException($cmdResult['error'] ?? 'interface reconfigure failed');
