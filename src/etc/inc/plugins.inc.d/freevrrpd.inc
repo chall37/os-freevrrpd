@@ -226,6 +226,127 @@ function freevrrpd_create_firewall_rules($device, $vridServerid)
 }
 
 /**
+ * Create firewall rules and interface assignment for VRRP (wizard version).
+ * Uses wizardToken for identification and pre-allocated ifkey.
+ * IMPORTANT: Does NOT save config - caller must call Config::save() after all mutations.
+ *
+ * @param int $vridServerid The VRID number
+ * @param string $wizardToken Unique token for rule identification
+ * @param string $ifkey Pre-allocated interface key (e.g., 'vrrp1')
+ * @return array ['success' => bool, 'ifkey' => string, 'rulesCreated' => int]
+ */
+function freevrrpd_create_firewall_rules_with_token($vridServerid, $wizardToken, $ifkey)
+{
+    $config = \OPNsense\Core\Config::getInstance();
+    $configObj = $config->object();
+
+    // Create interface assignment using pre-allocated key
+    $configObj->interfaces->addChild($ifkey);
+    $configObj->interfaces->$ifkey->addChild('if', "ngeth{$vridServerid}");
+    $configObj->interfaces->$ifkey->addChild('descr', strtoupper($ifkey));
+    $configObj->interfaces->$ifkey->addChild('enable', '1');
+    $configObj->interfaces->$ifkey->addChild('ipaddr', '');  // IP managed by freevrrpd
+
+    // Ensure filter section exists
+    if (!isset($configObj->filter)) {
+        $configObj->addChild('filter');
+    }
+
+    // IMPORTANT: Every rule created MUST include [{$wizardToken}] in description
+    // This is how we identify and delete our rules later
+
+    // Create IPv4 pass rule
+    $rule4 = $configObj->filter->addChild('rule');
+    $rule4->addChild('type', 'pass');
+    $rule4->addChild('ipprotocol', 'inet');
+    $rule4->addChild('descr', "VRRP{$vridServerid} allow LAN [{$wizardToken}]");
+    $rule4->addChild('interface', $ifkey);
+    $source4 = $rule4->addChild('source');
+    $source4->addChild('network', $ifkey);
+    $dest4 = $rule4->addChild('destination');
+    $dest4->addChild('any');
+
+    // Create IPv6 pass rule
+    $rule6 = $configObj->filter->addChild('rule');
+    $rule6->addChild('type', 'pass');
+    $rule6->addChild('ipprotocol', 'inet6');
+    $rule6->addChild('descr', "VRRP{$vridServerid} allow LAN IPv6 [{$wizardToken}]");
+    $rule6->addChild('interface', $ifkey);
+    $source6 = $rule6->addChild('source');
+    $source6->addChild('network', $ifkey);
+    $dest6 = $rule6->addChild('destination');
+    $dest6->addChild('any');
+
+    // DO NOT save here - caller (commitConfigChanges) performs single save
+    // This preserves the "single save" invariant
+
+    return [
+        'success' => true,
+        'ifkey' => $ifkey,
+        'rulesCreated' => 2
+    ];
+}
+
+/**
+ * Delete firewall rules by wizardToken.
+ * IMPORTANT: Does NOT save config - caller must call Config::save() after all mutations.
+ *
+ * @param string $wizardToken Unique token embedded in rule descriptions
+ * @return array ['success' => bool, 'deletedCount' => int, 'error' => string|null]
+ */
+function freevrrpd_delete_firewall_rules_by_token($wizardToken)
+{
+    // Guard: prevent accidentally deleting all rules if token is empty
+    if (empty($wizardToken)) {
+        return [
+            'success' => false,
+            'deletedCount' => 0,
+            'error' => 'wizardToken is empty - refusing to delete'
+        ];
+    }
+
+    $config = \OPNsense\Core\Config::getInstance();
+    $configObj = $config->object();
+
+    // Guard: filter section or rules may not exist
+    if (!isset($configObj->filter) || !isset($configObj->filter->rule)) {
+        return [
+            'success' => true,
+            'deletedCount' => 0,
+            'note' => 'No firewall rules exist'
+        ];
+    }
+
+    $toDelete = [];
+
+    // Scan all rules, match by exact bracketed token in description
+    $index = 0;
+    foreach ($configObj->filter->rule as $rule) {
+        $descr = (string)$rule->descr;
+
+        // Match: description contains our unique wizard token in brackets
+        if (strpos($descr, "[{$wizardToken}]") !== false) {
+            $toDelete[] = $index;
+        }
+        $index++;
+    }
+
+    // Delete in reverse order to preserve indices during deletion
+    rsort($toDelete);
+    foreach ($toDelete as $idx) {
+        unset($configObj->filter->rule[$idx]);
+    }
+
+    // DO NOT save here - caller (rollbackConfigCommitted) performs single save
+    // This preserves the "single save" invariant
+
+    return [
+        'success' => true,
+        'deletedCount' => count($toDelete)
+    ];
+}
+
+/**
  * Delete firewall rules and interface assignment for a VRRP device
  * @param string $device device name (e.g., 'ngeth0')
  * @return bool success

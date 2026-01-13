@@ -4,3 +4,9 @@
 if [ -f /usr/local/share/freevrrpd/freevrrpd.pkg ]; then
     /usr/sbin/pkg add -f /usr/local/share/freevrrpd/freevrrpd.pkg
 fi
+
+# Create state directory for wizard
+# The web server (www user) needs write access for state/lock files
+mkdir -p /var/db/freevrrpd
+chown www:wheel /var/db/freevrrpd
+chmod 750 /var/db/freevrrpd
