@@ -1660,23 +1660,29 @@ class WizardController extends ApiControllerBase
         $priority = $this->request->getPost('priority', 'int', 100);
         $password = $this->request->getPost('password', 'string', '');
 
+        syslog(LOG_DEBUG, "freevrrpd wizard: convertToVip called - interface={$interface} newIp={$newIp} vrid={$vrid}");
+
         // Input validation
         if (empty($interface) || empty($newIp)) {
+            syslog(LOG_DEBUG, "freevrrpd wizard: validation failed - interface or newIp empty");
             return ['status' => 'error', 'message' => 'Interface and new IP are required'];
         }
 
         if ($vrid < 1 || $vrid > 255) {
+            syslog(LOG_DEBUG, "freevrrpd wizard: validation failed - invalid VRID {$vrid}");
             return ['status' => 'error', 'message' => 'VRID must be between 1 and 255'];
         }
 
         // Strict format validation before using in paths/commands
         if (!preg_match('/^[a-z0-9_]+$/', $interface)) {
+            syslog(LOG_DEBUG, "freevrrpd wizard: validation failed - invalid interface format '{$interface}'");
             return ['status' => 'error', 'message' => 'Invalid interface name format'];
         }
 
         // Verify interface exists in config
         $config = Config::getInstance()->object();
         if (!isset($config->interfaces->$interface)) {
+            syslog(LOG_DEBUG, "freevrrpd wizard: validation failed - interface '{$interface}' not found");
             return ['status' => 'error', 'message' => "Interface '{$interface}' does not exist"];
         }
 
@@ -1685,6 +1691,7 @@ class WizardController extends ApiControllerBase
 
         if (isset($lockResult['error'])) {
             if ($lockResult['error'] === 'lock_open_failed') {
+                syslog(LOG_ERR, "freevrrpd wizard: lock file open failed for {$interface}");
                 return [
                     'status' => 'error',
                     'message' => 'Cannot acquire wizard lock: failed to open lock file. Check filesystem permissions.',
@@ -1693,6 +1700,7 @@ class WizardController extends ApiControllerBase
             }
 
             if ($lockResult['error'] === 'lock_held') {
+                syslog(LOG_DEBUG, "freevrrpd wizard: lock held by another process for {$interface}");
                 return [
                     'status' => 'error',
                     'message' => 'Wizard is already running for this interface. Wait for it to complete.',
@@ -1700,16 +1708,20 @@ class WizardController extends ApiControllerBase
                 ];
             }
 
+            syslog(LOG_ERR, "freevrrpd wizard: lock error for {$interface}: " . ($lockResult['error'] ?? 'unknown'));
             return [
                 'status' => 'error',
                 'message' => 'Cannot acquire wizard lock: ' . ($lockResult['error'] ?? 'unknown error')
             ];
         }
 
+        syslog(LOG_DEBUG, "freevrrpd wizard: lock acquired for {$interface}");
+
         try {
             return $this->executeConvertToVip($interface, $newIp, $newSubnet, $vrid, $priority, $password);
         } finally {
             $this->releaseWizardLock($lockResult);
+            syslog(LOG_DEBUG, "freevrrpd wizard: lock released for {$interface}");
         }
     }
 
@@ -1742,6 +1754,7 @@ class WizardController extends ApiControllerBase
         // Run preflight (no state file yet)
         $preflight = $this->runPreflight($interface, $newIp, $vrid);
         if (!$preflight['valid']) {
+            syslog(LOG_DEBUG, "freevrrpd wizard: preflight failed for {$interface}: " . implode(', ', $preflight['errors']));
             return [
                 'status' => 'error',
                 'message' => 'Preflight validation failed',
@@ -1888,6 +1901,7 @@ class WizardController extends ApiControllerBase
             $this->saveWizardState($state);
             $this->clearWizardState($interface);
 
+            syslog(LOG_INFO, "freevrrpd wizard: convertToVip completed successfully for {$interface}");
             return [
                 'status' => 'ok',
                 'message' => 'Successfully converted interface IP to VRRP VIP',
@@ -1899,25 +1913,31 @@ class WizardController extends ApiControllerBase
 
         } catch (\Exception $e) {
             // Mark current step as failed
+            $failedStep = null;
             foreach ($state['steps'] as $stepName => &$step) {
                 if ($step['state'] === 'in_progress') {
                     $step['state'] = 'failed';
+                    $failedStep = $stepName;
                     break;
                 }
             }
             unset($step);
+
+            syslog(LOG_WARNING, "freevrrpd wizard: convertToVip failed for {$interface} at step {$failedStep}: " . $e->getMessage());
 
             $state['state'] = 'failed';
             $state['error'] = $e->getMessage();
             $this->saveWizardState($state);
 
             // Attempt rollback
+            syslog(LOG_WARNING, "freevrrpd wizard: attempting rollback for {$interface}");
             $rollbackResult = $this->rollbackFromState($state);
 
             if ($rollbackResult['success'] === true) {
                 $state['state'] = 'rolled_back';
                 $this->saveWizardState($state);
                 $this->clearWizardState($interface);
+                syslog(LOG_WARNING, "freevrrpd wizard: rollback completed for {$interface}");
                 return [
                     'status' => 'error',
                     'message' => 'Failed: ' . $e->getMessage() . '. Changes rolled back.',
@@ -1927,6 +1947,7 @@ class WizardController extends ApiControllerBase
             } elseif ($rollbackResult['success'] === 'partial') {
                 $state['state'] = 'rollback_partial';
                 $this->saveWizardState($state);
+                syslog(LOG_ERR, "freevrrpd wizard: rollback partial for {$interface} - config restored but runtime cleanup failed");
                 return [
                     'status' => 'warning',
                     'message' => 'Failed: ' . $e->getMessage() . '. Config restored, but runtime cleanup failed.',
@@ -1938,6 +1959,7 @@ class WizardController extends ApiControllerBase
             } else {
                 $state['state'] = 'rollback_failed';
                 $this->saveWizardState($state);
+                syslog(LOG_ERR, "freevrrpd wizard: rollback FAILED for {$interface} - manual intervention required");
                 return [
                     'status' => 'error',
                     'message' => 'Failed and rollback incomplete. Manual intervention required.',
