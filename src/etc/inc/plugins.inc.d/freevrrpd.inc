@@ -226,6 +226,29 @@ function freevrrpd_create_firewall_rules($device, $vridServerid)
 }
 
 /**
+ * Query the actual ngeth interface name for a VRID.
+ * freevrrpd names its netgraph node "freevrrpd_vrid{N}" but the ngeth interface
+ * is numbered sequentially (ngeth0, ngeth1...) regardless of VRID.
+ *
+ * @param int $vrid The VRID number
+ * @return string|null The ngeth interface name (e.g., 'ngeth0') or null if not found
+ */
+function freevrrpd_get_ngeth_for_vrid($vrid)
+{
+    $output = [];
+    // The netgraph node is named freevrrpd_vrid{N}
+    exec("/usr/sbin/ngctl msg freevrrpd_vrid{$vrid}: getifname 2>/dev/null", $output);
+    // Parse output: 'Rec'd response "getifname" (1) from "[24]:":'
+    //               'Args:   "ngeth0"'
+    foreach ($output as $line) {
+        if (preg_match('/Args:\s*"(ngeth\d+)"/', $line, $matches)) {
+            return $matches[1];
+        }
+    }
+    return null;
+}
+
+/**
  * Create firewall rules and interface assignment for VRRP (wizard version).
  * Uses wizardToken for identification and pre-allocated ifkey.
  * IMPORTANT: Does NOT save config - caller must call Config::save() after all mutations.
@@ -233,19 +256,17 @@ function freevrrpd_create_firewall_rules($device, $vridServerid)
  * @param int $vridServerid The VRID number
  * @param string $wizardToken Unique token for rule identification
  * @param string $ifkey Pre-allocated interface key (e.g., 'vrrp1')
+ * @param string $ngethDevice The actual ngeth device name (e.g., 'ngeth0') - discovered via freevrrpd_get_ngeth_for_vrid()
  * @return array ['success' => bool, 'ifkey' => string, 'rulesCreated' => int]
  */
-function freevrrpd_create_firewall_rules_with_token($vridServerid, $wizardToken, $ifkey)
+function freevrrpd_create_firewall_rules_with_token($vridServerid, $wizardToken, $ifkey, $ngethDevice)
 {
     $config = \OPNsense\Core\Config::getInstance();
     $configObj = $config->object();
 
-    // Create interface assignment using pre-allocated key
-    $configObj->interfaces->addChild($ifkey);
-    $configObj->interfaces->$ifkey->addChild('if', "ngeth{$vridServerid}");
-    $configObj->interfaces->$ifkey->addChild('descr', strtoupper($ifkey));
-    $configObj->interfaces->$ifkey->addChild('enable', '1');
-    $configObj->interfaces->$ifkey->addChild('ipaddr', '');  // IP managed by freevrrpd
+    // NOTE: Interface assignment is created separately by the wizard's createInterfaceAssignment()
+    // This function only creates firewall rules. The $ngethDevice parameter is included for
+    // completeness but the rules reference $ifkey (the assignment key) not the device name.
 
     // Ensure filter section exists
     if (!isset($configObj->filter)) {

@@ -437,12 +437,13 @@ class WizardController extends ApiControllerBase
      * Run preflight validation before creating state file.
      * Validates without side effects.
      *
+     * NOTE: newIp parameter removed - wizard now removes the IP entirely instead of changing it.
+     *
      * @param string $interface Interface name (already validated)
-     * @param string $newIp New IP address
      * @param int $vrid VRID number
      * @return array ['valid' => bool, 'errors' => array, 'warnings' => array]
      */
-    private function runPreflight($interface, $newIp, $vrid)
+    private function runPreflight($interface, $vrid)
     {
         $errors = [];
         $warnings = [];
@@ -486,14 +487,7 @@ class WizardController extends ApiControllerBase
             }
         }
 
-        // New IP not in use (optional ARP check)
-        if ($ifconfig) {
-            $device = (string)$ifconfig->{'if'};
-            $ipCheck = $this->checkIpInUse($newIp, $device);
-            if ($ipCheck['inUse']) {
-                $errors[] = "IP {$newIp} is already in use (MAC: {$ipCheck['mac']})";
-            }
-        }
+        // NOTE: newIp check removed - wizard now removes the IP entirely instead of changing it
 
         // Verify configd is responsive and freevrrpd plugin is registered
         $backend = new Backend();
@@ -511,24 +505,25 @@ class WizardController extends ApiControllerBase
             }
         }
 
-        // Session drop warning
+        // Session drop warning - IP will be REMOVED, not changed
         if ($ifconfig) {
             $currentIp = (string)$ifconfig->ipaddr;
             $serverAddr = $_SERVER['SERVER_ADDR'] ?? '';
 
-            // Always warn that IP is changing
+            // Warn that IP will be removed from physical interface
             $warnings[] = [
-                'type' => 'ip_change',
-                'message' => "This wizard changes the interface IP from {$currentIp} to {$newIp}. " .
-                            "If your session drops, reconnect via {$newIp}.",
-                'reconnectIp' => $newIp
+                'type' => 'ip_removed',
+                'message' => "This wizard REMOVES the IP {$currentIp} from the physical interface. " .
+                            "The VIP will be on an ngeth interface. " .
+                            "Ensure you have alternate access (management interface, console) or reconnect via VIP after completion.",
+                'currentIp' => $currentIp
             ];
 
             // Add specific "WILL drop" warning if connected via this IP
             if ($serverAddr === $currentIp) {
                 $warnings[] = [
                     'type' => 'session_will_drop',
-                    'message' => "You are connected to {$currentIp}. Your session WILL drop.",
+                    'message' => "You are connected to {$currentIp}. Your session WILL drop during this wizard.",
                     'currentServerAddr' => $serverAddr
                 ];
             }
@@ -606,47 +601,29 @@ class WizardController extends ApiControllerBase
     // CONFIG CHANGES (THREE-PHASE COMMIT)
     // =========================================================================
 
+    // =========================================================================
+    // NEW STEP HELPERS (replacing old monolithic commitConfigChanges)
+    // =========================================================================
+
     /**
-     * Commit all config changes with early identifier persistence.
-     * THREE PHASES:
-     * 1. Allocate identifiers and persist (before any mutations)
-     * 2. Apply all mutations
-     * 3. Save config
+     * Step: vrid_created - Create VRID only (no interface assignment or firewall rules).
+     * Saves config after creating VRID.
      *
      * @param array &$state State array (modified in place)
-     * @return array Step data including vridUuid, interfaceAssignmentKey, dhcp info
+     * @return array ['vridUuid' => string]
      */
-    private function commitConfigChanges(&$state)
+    private function createVridOnly(&$state)
     {
-        $config = Config::getInstance()->object();
         $interface = $state['interface'];
         $params = $state['params'];
         $wizardToken = $state['wizardToken'];
 
         // Step data and forward progress tracking
-        $stepData = &$state['steps']['config_committed']['data'];
+        $stepData = &$state['steps']['vrid_created']['data'];
         $progress = &$stepData['forwardProgress'];
         $progress = [];
 
-        // =====================================================================
-        // PHASE 1: ALLOCATE IDENTIFIERS AND PERSIST (no config mutations yet)
-        // =====================================================================
-
-        // 1a. Capture DHCP prior state BEFORE any modifications
-        $dhcpModified = $this->willModifyDhcp($interface);
-        $dnsmasq = null;  // Will be set if DHCP needs modification
-        if ($dhcpModified) {
-            $dnsmasq = new \OPNsense\Dnsmasq\Dnsmasq();
-            $stepData['dhcp'] = [
-                'modified' => true,
-                'action' => 'added_to_no_interface',
-                'priorNoInterface' => (string)$dnsmasq->dhcp->no_interface
-            ];
-            $progress['dhcpPriorCaptured'] = true;
-            $this->saveWizardState($state);
-        }
-
-        // 1b. Allocate VRID node and capture UUID (don't serialize yet)
+        // Allocate VRID node and capture UUID
         $model = new \OPNsense\Freevrrpd\Freevrrpd();
         $vridNode = $model->vrids->vrid->add();
         $vridUuid = $vridNode->getAttributes()['uuid'];
@@ -654,17 +631,7 @@ class WizardController extends ApiControllerBase
         $progress['vridAllocated'] = true;
         $this->saveWizardState($state);
 
-        // 1c. Determine interface assignment key (don't create it yet)
-        $ifkey = $this->allocateVrrpInterfaceKey();
-        $stepData['interfaceAssignmentKey'] = $ifkey;
-        $progress['interfaceKeyAllocated'] = true;
-        $this->saveWizardState($state);
-
-        // =====================================================================
-        // PHASE 2: APPLY ALL MUTATIONS (identifiers already persisted)
-        // =====================================================================
-
-        // 2a. Configure and serialize VRID
+        // Configure VRID
         $vridNode->enabled = '1';
         $vridNode->serverid = (string)$params['vrid'];
         $vridNode->interface = $interface;
@@ -683,30 +650,232 @@ class WizardController extends ApiControllerBase
         $progress['vridConfigured'] = true;
         $this->saveWizardState($state);
 
-        // 2b. Create interface assignment and firewall rules
+        // Save config
+        Config::getInstance()->save();
+        $progress['configSaved'] = true;
+        $this->saveWizardState($state);
+
+        return $stepData;
+    }
+
+    /**
+     * Step: ip_removed - Remove IP from physical interface entirely.
+     * This is the key fix for Bug 2: we remove the IP instead of changing it,
+     * so there's no routing conflict with the VIP.
+     *
+     * @param array &$state State array (modified in place)
+     */
+    private function removeInterfaceIp(&$state)
+    {
+        $config = Config::getInstance()->object();
+        $interface = $state['interface'];
+
+        // Step data and forward progress tracking
+        $stepData = &$state['steps']['ip_removed']['data'];
+        $progress = &$stepData['forwardProgress'];
+        $progress = [];
+
+        // Remove IP from interface (not change it!)
+        // This avoids the routing/MAC conflict where both physical and virtual
+        // interfaces have IPs in the same subnet
+        unset($config->interfaces->$interface->ipaddr);
+        unset($config->interfaces->$interface->subnet);
+        $progress['interfaceIpRemoved'] = true;
+        $this->saveWizardState($state);
+
+        // Save config
+        Config::getInstance()->save();
+        $progress['configSaved'] = true;
+        $this->saveWizardState($state);
+    }
+
+    /**
+     * Step: ngeth_discovered - Discover the actual ngeth device name via ngctl.
+     * This is the key fix for Bug 1: we query the actual interface name instead
+     * of assuming ngeth{VRID}.
+     *
+     * Uses the new freevrrpd_get_ngeth_for_vrid() helper from freevrrpd.inc.
+     * Falls back to polling if ngctl query fails.
+     *
+     * @param int $vrid VRID number
+     * @param array &$state State array (modified in place for heartbeat)
+     * @return string|null ngeth device name or null if not found
+     */
+    private function discoverNgethDevice($vrid, &$state)
+    {
         require_once '/usr/local/etc/inc/plugins.inc.d/freevrrpd.inc';
-        $fwResult = freevrrpd_create_firewall_rules_with_token($params['vrid'], $wizardToken, $ifkey);
+
+        $maxAttempts = 10;
+        $sleepSeconds = 2;
+        $expectedVip = $state['before']['interfaceIp'];
+
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            // Heartbeat: update state file each iteration
+            $state['steps']['ngeth_discovered']['data']['currentAttempt'] = $attempt;
+            $state['steps']['ngeth_discovered']['data']['maxAttempts'] = $maxAttempts;
+            $this->saveWizardState($state);
+
+            // Method 1: Query ngctl for the interface name
+            // The netgraph node is named "freevrrpd_vrid{N}" deterministically
+            $ngethDevice = freevrrpd_get_ngeth_for_vrid($vrid);
+            if ($ngethDevice !== null) {
+                syslog(LOG_DEBUG, "freevrrpd wizard: discovered ngeth via ngctl: {$ngethDevice}");
+                return $ngethDevice;
+            }
+
+            // Method 2: Fall back to polling for ngeth with VIP
+            $ngethDevice = $this->findNgethWithVip($expectedVip);
+            if ($ngethDevice !== null) {
+                syslog(LOG_DEBUG, "freevrrpd wizard: discovered ngeth via VIP scan: {$ngethDevice}");
+                return $ngethDevice;
+            }
+
+            if ($attempt < $maxAttempts) {
+                sleep($sleepSeconds);
+            }
+        }
+
+        syslog(LOG_WARNING, "freevrrpd wizard: failed to discover ngeth for VRID {$vrid} after {$maxAttempts} attempts");
+        return null;
+    }
+
+    /**
+     * Find ngeth interface with a specific VIP address.
+     * Helper for discoverNgethDevice fallback.
+     *
+     * @param string $vip VIP address to look for
+     * @return string|null ngeth device name or null if not found
+     */
+    private function findNgethWithVip($vip)
+    {
+        // List all interfaces
+        $output = [];
+        exec('/sbin/ifconfig -l', $output);
+        if (empty($output[0])) {
+            return null;
+        }
+
+        foreach (explode(' ', $output[0]) as $ifname) {
+            if (preg_match('/^ngeth\d+$/', $ifname)) {
+                // Check if this interface has the VIP
+                $ifconfigOutput = [];
+                exec("/sbin/ifconfig " . escapeshellarg($ifname) . " 2>/dev/null", $ifconfigOutput);
+                $ifconfigStr = implode("\n", $ifconfigOutput);
+                if (strpos($ifconfigStr, "inet {$vip} ") !== false) {
+                    return $ifname;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Step: interface_assigned - Create interface assignment with correct ngeth name.
+     * This happens AFTER freevrrpd creates the ngeth, so we use the discovered device name.
+     *
+     * @param array &$state State array (modified in place)
+     * @param string $ngethDevice The discovered ngeth device name (e.g., 'ngeth0')
+     * @return string The interface key (e.g., 'vrrp1')
+     */
+    private function createInterfaceAssignment(&$state, $ngethDevice)
+    {
+        $config = Config::getInstance()->object();
+        $params = $state['params'];
+
+        // Step data and forward progress tracking
+        $stepData = &$state['steps']['interface_assigned']['data'];
+        $progress = &$stepData['forwardProgress'];
+        $progress = [];
+
+        // Allocate interface key
+        $ifkey = $this->allocateVrrpInterfaceKey();
+        $stepData['interfaceAssignmentKey'] = $ifkey;
+        $progress['interfaceKeyAllocated'] = true;
+        $this->saveWizardState($state);
+
+        // Create interface assignment with the CORRECT ngeth device name
+        // (This is the fix for Bug 1 - we use the discovered name, not hardcoded)
+        $configObj = Config::getInstance()->object();
+        $configObj->interfaces->addChild($ifkey);
+        $configObj->interfaces->$ifkey->addChild('if', $ngethDevice);  // Use discovered device!
+        $configObj->interfaces->$ifkey->addChild('descr', strtoupper($ifkey));
+        $configObj->interfaces->$ifkey->addChild('enable', '1');
+        $configObj->interfaces->$ifkey->addChild('ipaddr', '');  // IP managed by freevrrpd
+        $progress['interfaceAssignmentCreated'] = true;
+        $this->saveWizardState($state);
+
+        // Save config
+        Config::getInstance()->save();
+        $progress['configSaved'] = true;
+        $this->saveWizardState($state);
+
+        return $ifkey;
+    }
+
+    /**
+     * Step: firewall_configured - Create firewall rules for the ngeth interface.
+     *
+     * @param array &$state State array (modified in place)
+     * @param string $ngethDevice The discovered ngeth device name
+     * @param string $ifkey The interface assignment key
+     */
+    private function createFirewallRulesForNgeth(&$state, $ngethDevice, $ifkey)
+    {
+        $params = $state['params'];
+        $wizardToken = $state['wizardToken'];
+
+        // Step data and forward progress tracking
+        $stepData = &$state['steps']['firewall_configured']['data'];
+        $progress = &$stepData['forwardProgress'];
+        $progress = [];
+
+        require_once '/usr/local/etc/inc/plugins.inc.d/freevrrpd.inc';
+
+        // Create firewall rules with the CORRECT ngeth device name
+        // Note: The interface assignment was already created in createInterfaceAssignment
+        // so we pass the ngethDevice to freevrrpd_create_firewall_rules_with_token
+        $fwResult = freevrrpd_create_firewall_rules_with_token($params['vrid'], $wizardToken, $ifkey, $ngethDevice);
         $progress['firewallRulesCreated'] = true;
         $this->saveWizardState($state);
 
-        // 2c. Modify interface IP
-        $config->interfaces->$interface->ipaddr = $params['newIp'];
-        $config->interfaces->$interface->subnet = $params['newSubnet'];
-        $progress['interfaceIpModified'] = true;
+        // Save config
+        Config::getInstance()->save();
+        $progress['configSaved'] = true;
+        $this->saveWizardState($state);
+    }
+
+    /**
+     * Step: dhcp_configured - Disable DHCP on physical interface.
+     * After VIP is active on ngeth, we disable DHCP on the physical interface
+     * so that only the ngeth serves DHCP (with VIP as gateway).
+     *
+     * @param array &$state State array (modified in place)
+     * @return array ['modified' => bool, 'priorNoInterface' => string, 'newNoInterface' => string]
+     */
+    private function configureDhcpForVrrp(&$state)
+    {
+        $interface = $state['interface'];
+
+        // Step data and forward progress tracking
+        $stepData = &$state['steps']['dhcp_configured']['data'];
+        $progress = &$stepData['forwardProgress'];
+        $progress = [];
+
+        // Capture prior state
+        $dnsmasq = new \OPNsense\Dnsmasq\Dnsmasq();
+        $priorNoInterface = (string)$dnsmasq->dhcp->no_interface;
+        $stepData['priorNoInterface'] = $priorNoInterface;
+        $progress['dhcpPriorCaptured'] = true;
         $this->saveWizardState($state);
 
-        // 2d. Modify DHCP if needed
-        if ($dhcpModified && $dnsmasq !== null) {
-            $newNoInterface = $this->addInterfaceToNoInterface($interface, $dnsmasq);
-            $stepData['dhcp']['newNoInterface'] = $newNoInterface;
-            $progress['dhcpModified'] = true;
-            $this->saveWizardState($state);
-        }
+        // Add interface to no_interface list
+        $newNoInterface = $this->addInterfaceToNoInterface($interface, $dnsmasq);
+        $stepData['newNoInterface'] = $newNoInterface;
+        $progress['dhcpModified'] = true;
+        $this->saveWizardState($state);
 
-        // =====================================================================
-        // PHASE 3: SAVE CONFIG (all identifiers persisted, all mutations applied)
-        // =====================================================================
-
+        // Save config
         Config::getInstance()->save();
         $progress['configSaved'] = true;
         $this->saveWizardState($state);
@@ -737,10 +906,28 @@ class WizardController extends ApiControllerBase
         $this->saveWizardState($state);
 
         // Steps with explicit rollback actions, in reverse execution order
-        $stepOrder = ['wait_for_ngeth', 'freevrrpd_restarted', 'config_committed'];
+        // New step structure:
+        // - dhcp_configured: rollback DHCP changes
+        // - firewall_configured: delete firewall rules
+        // - interface_assigned: delete interface assignment
+        // - ngeth_discovered: observation only (handled by freevrrpd_started)
+        // - freevrrpd_started: stop freevrrpd, cleanup ngeth
+        // - ip_removed: restore original IP
+        // - vrid_created: delete VRID
+        $stepOrder = [
+            'dhcp_configured',
+            'firewall_configured',
+            'interface_assigned',
+            'ngeth_discovered',
+            'freevrrpd_started',
+            'ip_removed',
+            'vrid_created'
+        ];
 
-        // Steps whose rollback is delegated to config_committed
-        $delegatedSteps = ['interface_reconfigured', 'filter_reloaded', 'dhcp_restarted'];
+        // Steps whose rollback is delegated to another step
+        // - interface_reconfigured: delegated to ip_removed (reconfigure will re-apply IP)
+        // - filter_reloaded: delegated to firewall_configured (rules deleted, filter reloaded)
+        $delegatedSteps = ['interface_reconfigured', 'filter_reloaded'];
 
         $backend = new Backend();
 
@@ -767,20 +954,25 @@ class WizardController extends ApiControllerBase
                 $this->saveWizardState($state);
                 $result['rolledBack'][] = $stepName;
 
-                // After config_committed rollback succeeds, record rollback for delegated steps
-                if ($stepName === 'config_committed') {
-                    foreach ($delegatedSteps as $delegatedStep) {
-                        $delegatedStepState = $state['steps'][$delegatedStep]['state'] ?? 'pending';
-                        if (in_array($delegatedStepState, ['completed', 'failed', 'in_progress'], true)) {
-                            $state['steps'][$delegatedStep]['data']['rollback'] = [
-                                'attempted' => true,
-                                'outcome' => 'delegated',
-                                'delegatedTo' => 'config_committed',
-                                'at' => gmdate('c')
-                            ];
-                            $this->saveWizardState($state);
-                            $result['rolledBack'][] = $delegatedStep;
-                        }
+                // Record rollback for delegated steps based on which step completed rollback
+                // - ip_removed rollback triggers interface_reconfigured delegation
+                // - firewall_configured rollback triggers filter_reloaded delegation
+                $delegationMap = [
+                    'ip_removed' => 'interface_reconfigured',
+                    'firewall_configured' => 'filter_reloaded'
+                ];
+                if (isset($delegationMap[$stepName])) {
+                    $delegatedStep = $delegationMap[$stepName];
+                    $delegatedStepState = $state['steps'][$delegatedStep]['state'] ?? 'pending';
+                    if (in_array($delegatedStepState, ['completed', 'failed', 'in_progress'], true)) {
+                        $state['steps'][$delegatedStep]['data']['rollback'] = [
+                            'attempted' => true,
+                            'outcome' => 'delegated',
+                            'delegatedTo' => $stepName,
+                            'at' => gmdate('c')
+                        ];
+                        $this->saveWizardState($state);
+                        $result['rolledBack'][] = $delegatedStep;
                     }
                 }
             } catch (\Exception $e) {
@@ -796,8 +988,9 @@ class WizardController extends ApiControllerBase
                     'data' => $state['steps'][$stepName]['data'] ?? []
                 ];
 
-                // Policy: continue unless config_committed fails
-                if ($stepName === 'config_committed') {
+                // Policy: vrid_created and ip_removed are critical - if they fail, we can't continue
+                // Other steps are non-critical - we continue to attempt remaining rollbacks
+                if (in_array($stepName, ['vrid_created', 'ip_removed'], true)) {
                     $result['success'] = false;
                     $result['criticalFailure'] = true;
                     break;
@@ -847,11 +1040,18 @@ class WizardController extends ApiControllerBase
         $data = $step['data'] ?? [];
 
         switch ($stepName) {
-            case 'config_committed':
-                $this->rollbackConfigCommitted($state, $data);
+            case 'vrid_created':
+                // Delete VRID by UUID or token
+                $this->rollbackVridCreated($state, $data);
                 break;
 
-            case 'freevrrpd_restarted':
+            case 'ip_removed':
+                // Restore original IP and reconfigure interface
+                $this->rollbackIpRemoved($state, $backend);
+                break;
+
+            case 'freevrrpd_started':
+                // Stop freevrrpd and cleanup ngeth
                 $cmdResult = $this->runConfigdCommand($backend, "freevrrpd stop", "Freevrrpd stop (rollback)");
                 if (!$cmdResult['okToContinue']) {
                     throw new \RuntimeException($cmdResult['error'] ?? 'freevrrpd stop failed');
@@ -862,29 +1062,40 @@ class WizardController extends ApiControllerBase
                 }
                 break;
 
-            case 'wait_for_ngeth':
-                // Observation step - handled by freevrrpd stop
-                $state['steps'][$stepName]['data']['rollbackHandledBy'] = 'freevrrpd_restarted';
+            case 'ngeth_discovered':
+                // Observation step - handled by freevrrpd_started
+                $state['steps'][$stepName]['data']['rollbackHandledBy'] = 'freevrrpd_started';
+                break;
+
+            case 'interface_assigned':
+                // Delete interface assignment
+                $this->rollbackInterfaceAssigned($state, $data);
+                break;
+
+            case 'firewall_configured':
+                // Delete firewall rules and reload filter
+                $this->rollbackFirewallConfigured($state, $backend);
+                break;
+
+            case 'dhcp_configured':
+                // Restore DHCP config and restart dnsmasq
+                $this->rollbackDhcpConfigured($state, $data, $backend);
                 break;
         }
     }
 
     /**
-     * Rollback config_committed step.
-     * Restores config AND re-applies runtime commands.
+     * Rollback vrid_created step - delete the VRID.
      *
      * @param array &$state State array
      * @param array $data Step data
      */
-    private function rollbackConfigCommitted(&$state, $data)
+    private function rollbackVridCreated(&$state, $data)
     {
-        $config = Config::getInstance()->object();
-        $interface = $state['interface'];
-
-        $rollbackProgress = &$state['steps']['config_committed']['data']['rollbackProgress'];
+        $rollbackProgress = &$state['steps']['vrid_created']['data']['rollbackProgress'];
         $rollbackProgress = $rollbackProgress ?? [];
 
-        // Delete VRID if created (try UUID first, then token fallback)
+        // Delete VRID by UUID (try UUID first, then token fallback)
         $vridUuid = $data['vridUuid'] ?? null;
         if (!$vridUuid && !empty($state['wizardToken'])) {
             $vridUuid = $this->findVridByToken($state['wizardToken']);
@@ -894,17 +1105,88 @@ class WizardController extends ApiControllerBase
             if (isset($model->vrids->vrid->{$vridUuid})) {
                 $model->vrids->vrid->del($vridUuid);
                 $model->serializeToConfig();
+                Config::getInstance()->save();
             }
             $rollbackProgress['vridDeleted'] = true;
             $rollbackProgress['vridDeletedByToken'] = empty($data['vridUuid']);
         }
+        $this->saveWizardState($state);
+    }
 
-        // Restore interface IP
+    /**
+     * Rollback ip_removed step - restore original IP and reconfigure interface.
+     *
+     * @param array &$state State array
+     * @param Backend $backend Backend instance
+     */
+    private function rollbackIpRemoved(&$state, Backend $backend)
+    {
+        $config = Config::getInstance()->object();
+        $interface = $state['interface'];
+
+        $rollbackProgress = &$state['steps']['ip_removed']['data']['rollbackProgress'];
+        $rollbackProgress = $rollbackProgress ?? [];
+
+        // Restore original IP
         if (isset($config->interfaces->$interface)) {
             $config->interfaces->$interface->ipaddr = $state['before']['interfaceIp'];
             $config->interfaces->$interface->subnet = $state['before']['interfaceSubnet'];
             $rollbackProgress['interfaceIpRestored'] = true;
         }
+
+        // Save config
+        Config::getInstance()->save();
+        $rollbackProgress['configSaved'] = true;
+        $this->saveWizardState($state);
+
+        // Re-apply runtime: reconfigure interface
+        $cmdResult = $this->reconfigureInterface($backend, $interface);
+        if (!$cmdResult['okToContinue']) {
+            $this->saveWizardState($state);
+            throw new \RuntimeException("Interface reconfigure failed during rollback: " . ($cmdResult['error'] ?? 'unknown'));
+        }
+        $rollbackProgress['interfaceReconfigured'] = true;
+        $this->saveWizardState($state);
+    }
+
+    /**
+     * Rollback interface_assigned step - delete interface assignment.
+     *
+     * @param array &$state State array
+     * @param array $data Step data
+     */
+    private function rollbackInterfaceAssigned(&$state, $data)
+    {
+        $config = Config::getInstance()->object();
+
+        $rollbackProgress = &$state['steps']['interface_assigned']['data']['rollbackProgress'];
+        $rollbackProgress = $rollbackProgress ?? [];
+
+        // Delete interface assignment
+        if (!empty($data['interfaceAssignmentKey'])) {
+            $key = $data['interfaceAssignmentKey'];
+            if (isset($config->interfaces->$key)) {
+                unset($config->interfaces->$key);
+                $rollbackProgress['interfaceAssignmentDeleted'] = true;
+            }
+        }
+
+        // Save config
+        Config::getInstance()->save();
+        $rollbackProgress['configSaved'] = true;
+        $this->saveWizardState($state);
+    }
+
+    /**
+     * Rollback firewall_configured step - delete firewall rules and reload filter.
+     *
+     * @param array &$state State array
+     * @param Backend $backend Backend instance
+     */
+    private function rollbackFirewallConfigured(&$state, Backend $backend)
+    {
+        $rollbackProgress = &$state['steps']['firewall_configured']['data']['rollbackProgress'];
+        $rollbackProgress = $rollbackProgress ?? [];
 
         // Delete firewall rules by wizardToken
         if (!empty($state['wizardToken'])) {
@@ -913,18 +1195,38 @@ class WizardController extends ApiControllerBase
             $rollbackProgress['firewallRulesDeleted'] = true;
         }
 
-        // Delete interface assignment
-        if (!empty($data['interfaceAssignmentKey'])) {
-            $key = $data['interfaceAssignmentKey'];
-            if (isset($config->interfaces->$key)) {
-                unset($config->interfaces->$key);
-            }
-            $rollbackProgress['interfaceAssignmentDeleted'] = true;
+        // Save config
+        Config::getInstance()->save();
+        $rollbackProgress['configSaved'] = true;
+        $this->saveWizardState($state);
+
+        // Reload filter
+        $cmdResult = $this->runConfigdCommand($backend, "filter reload", "Filter reload (rollback)");
+        if (!$cmdResult['okToContinue']) {
+            $this->saveWizardState($state);
+            throw new \RuntimeException("Filter reload failed during rollback: " . ($cmdResult['error'] ?? 'unknown'));
         }
+        $rollbackProgress['filterReloaded'] = true;
+        $this->saveWizardState($state);
+    }
+
+    /**
+     * Rollback dhcp_configured step - restore DHCP config and restart dnsmasq.
+     *
+     * @param array &$state State array
+     * @param array $data Step data
+     * @param Backend $backend Backend instance
+     */
+    private function rollbackDhcpConfigured(&$state, $data, Backend $backend)
+    {
+        $rollbackProgress = &$state['steps']['dhcp_configured']['data']['rollbackProgress'];
+        $rollbackProgress = $rollbackProgress ?? [];
 
         // Restore DHCP config
-        if (!empty($data['dhcp']['modified'])) {
-            $this->rollbackDhcpChanges($data['dhcp']);
+        if (!empty($data['priorNoInterface']) || isset($data['priorNoInterface'])) {
+            $dnsmasq = new \OPNsense\Dnsmasq\Dnsmasq();
+            $dnsmasq->dhcp->no_interface = $data['priorNoInterface'];
+            $dnsmasq->serializeToConfig();
             $rollbackProgress['dhcpRestored'] = true;
         }
 
@@ -933,42 +1235,22 @@ class WizardController extends ApiControllerBase
         $rollbackProgress['configSaved'] = true;
         $this->saveWizardState($state);
 
-        // Re-apply runtime commands
-        $backend = new Backend();
-
-        $cmdResult = $this->reconfigureInterface($backend, $interface);
+        // Restart dnsmasq
+        $cmdResult = $this->runConfigdCommand($backend, "template reload OPNsense/Dnsmasq", "Dnsmasq template reload (rollback)");
         if (!$cmdResult['okToContinue']) {
             $this->saveWizardState($state);
-            throw new \RuntimeException("Interface reconfigure failed during rollback: " . ($cmdResult['error'] ?? 'unknown'));
+            throw new \RuntimeException("Dnsmasq template reload failed during rollback: " . ($cmdResult['error'] ?? 'unknown'));
         }
-        $rollbackProgress['interfaceReconfigured'] = true;
+        $rollbackProgress['dnsmasqTemplateReloaded'] = true;
         $this->saveWizardState($state);
 
-        $cmdResult = $this->runConfigdCommand($backend, "filter reload", "Filter reload (rollback)");
+        $cmdResult = $this->runConfigdCommand($backend, "dnsmasq restart", "Dnsmasq restart (rollback)");
         if (!$cmdResult['okToContinue']) {
             $this->saveWizardState($state);
-            throw new \RuntimeException("Filter reload failed during rollback: " . ($cmdResult['error'] ?? 'unknown'));
+            throw new \RuntimeException("Dnsmasq restart failed during rollback: " . ($cmdResult['error'] ?? 'unknown'));
         }
-        $rollbackProgress['filterReloaded'] = true;
+        $rollbackProgress['dnsmasqRestarted'] = true;
         $this->saveWizardState($state);
-
-        if (!empty($data['dhcp']['modified'])) {
-            $cmdResult = $this->runConfigdCommand($backend, "template reload OPNsense/Dnsmasq", "Dnsmasq template reload (rollback)");
-            if (!$cmdResult['okToContinue']) {
-                $this->saveWizardState($state);
-                throw new \RuntimeException("Dnsmasq template reload failed during rollback: " . ($cmdResult['error'] ?? 'unknown'));
-            }
-            $rollbackProgress['dnsmasqTemplateReloaded'] = true;
-            $this->saveWizardState($state);
-
-            $cmdResult = $this->runConfigdCommand($backend, "dnsmasq restart", "Dnsmasq restart (rollback)");
-            if (!$cmdResult['okToContinue']) {
-                $this->saveWizardState($state);
-                throw new \RuntimeException("Dnsmasq restart failed during rollback: " . ($cmdResult['error'] ?? 'unknown'));
-            }
-            $rollbackProgress['dnsmasqRestarted'] = true;
-            $this->saveWizardState($state);
-        }
     }
 
     /**
@@ -1020,63 +1302,72 @@ class WizardController extends ApiControllerBase
             $forwardProgress = $data['forwardProgress'] ?? [];
 
             switch ($stepName) {
-                case 'config_committed':
-                    // VRID
+                case 'vrid_created':
+                    // VRID needs deletion if it was configured and not deleted
                     if (!empty($forwardProgress['vridConfigured']) &&
                         empty($rollbackProgress['vridDeleted']) &&
                         !empty($data['vridUuid'])) {
                         $steps[] = "Delete VRID with UUID: {$data['vridUuid']} via Services > FreeVRRPd > VRIDs";
                     }
+                    break;
 
-                    // Firewall rules
+                case 'ip_removed':
+                    // Interface IP needs restoration if it was removed and not restored
+                    if (!empty($forwardProgress['interfaceIpRemoved']) &&
+                        empty($rollbackProgress['interfaceIpRestored'])) {
+                        $steps[] = "Restore interface IP to {$state['before']['interfaceIp']}/{$state['before']['interfaceSubnet']} via Interfaces > " . strtoupper($interface);
+                    }
+                    // Runtime commands
+                    if (!empty($rollbackProgress['configSaved']) &&
+                        empty($rollbackProgress['interfaceReconfigured'])) {
+                        $steps[] = "Run: configctl interface reconfigure {$interface}";
+                    }
+                    break;
+
+                case 'freevrrpd_started':
+                case 'ngeth_discovered':
+                    $steps[] = "Run: configctl freevrrpd stop && configctl freevrrpd cleanup";
+                    break;
+
+                case 'interface_assigned':
+                    // Interface assignment needs deletion if created and not deleted
+                    if (!empty($forwardProgress['interfaceAssignmentCreated']) &&
+                        empty($rollbackProgress['interfaceAssignmentDeleted']) &&
+                        !empty($data['interfaceAssignmentKey'])) {
+                        $steps[] = "Delete interface assignment '{$data['interfaceAssignmentKey']}' via Interfaces > Assignments";
+                    }
+                    break;
+
+                case 'firewall_configured':
+                    // Firewall rules need deletion if created and not deleted
                     if (!empty($forwardProgress['firewallRulesCreated']) &&
                         empty($rollbackProgress['firewallRulesDeleted']) &&
                         !empty($state['wizardToken'])) {
                         $steps[] = "Delete firewall rules containing [{$state['wizardToken']}] via Firewall > Rules";
                     }
-
-                    // Interface assignment
-                    if (!empty($forwardProgress['firewallRulesCreated']) &&
-                        empty($rollbackProgress['interfaceAssignmentDeleted']) &&
-                        !empty($data['interfaceAssignmentKey'])) {
-                        $steps[] = "Delete interface assignment '{$data['interfaceAssignmentKey']}' via Interfaces > Assignments";
-                    }
-
-                    // Interface IP
-                    if (!empty($forwardProgress['interfaceIpModified']) &&
-                        empty($rollbackProgress['interfaceIpRestored'])) {
-                        $steps[] = "Restore interface IP to {$state['before']['interfaceIp']}/{$state['before']['interfaceSubnet']} via Interfaces > " . strtoupper($interface);
-                    }
-
-                    // DHCP
-                    if (!empty($forwardProgress['dhcpModified']) &&
-                        empty($rollbackProgress['dhcpRestored']) &&
-                        !empty($data['dhcp']['priorNoInterface'])) {
-                        $steps[] = "Restore DHCP no_interface to: '{$data['dhcp']['priorNoInterface']}' via Services > Dnsmasq DHCP";
-                    }
-
-                    // Runtime commands (if config was saved)
-                    if (!empty($rollbackProgress['configSaved'])) {
-                        if (empty($rollbackProgress['interfaceReconfigured'])) {
-                            $steps[] = "Run: configctl interface reconfigure {$interface}";
-                        }
-                        if (empty($rollbackProgress['filterReloaded'])) {
-                            $steps[] = "Run: configctl filter reload";
-                        }
-                        if (!empty($data['dhcp']['modified'])) {
-                            if (empty($rollbackProgress['dnsmasqTemplateReloaded'])) {
-                                $steps[] = "Run: configctl template reload OPNsense/Dnsmasq";
-                            }
-                            if (empty($rollbackProgress['dnsmasqRestarted'])) {
-                                $steps[] = "Run: configctl dnsmasq restart";
-                            }
-                        }
+                    // Runtime commands
+                    if (!empty($rollbackProgress['configSaved']) &&
+                        empty($rollbackProgress['filterReloaded'])) {
+                        $steps[] = "Run: configctl filter reload";
                     }
                     break;
 
-                case 'freevrrpd_restarted':
-                case 'wait_for_ngeth':
-                    $steps[] = "Run: configctl freevrrpd stop && configctl freevrrpd cleanup";
+                case 'dhcp_configured':
+                    // DHCP config needs restoration if modified and not restored
+                    if (!empty($forwardProgress['dhcpModified']) &&
+                        empty($rollbackProgress['dhcpRestored']) &&
+                        isset($data['priorNoInterface'])) {
+                        $steps[] = "Restore DHCP no_interface to: '{$data['priorNoInterface']}' via Services > Dnsmasq DHCP";
+                    }
+                    // Runtime commands
+                    if (!empty($rollbackProgress['configSaved'])) {
+                        if (empty($rollbackProgress['dnsmasqTemplateReloaded'])) {
+                            $steps[] = "Run: configctl template reload OPNsense/Dnsmasq";
+                        }
+                        if (empty($rollbackProgress['dnsmasqRestarted'])) {
+                            $steps[] = "Run: configctl dnsmasq restart";
+                        }
+                    }
                     break;
             }
         }
@@ -1654,18 +1945,18 @@ class WizardController extends ApiControllerBase
     public function convertToVipAction()
     {
         $interface = $this->request->getPost('interface', 'string', '');
-        $newIp = $this->request->getPost('newIp', 'string', '');
-        $newSubnet = $this->request->getPost('newSubnet', 'string', '24');
+        // NOTE: newIp/newSubnet removed - wizard now removes the IP entirely instead of changing it
+        // TODO: Future enhancement could offer to create a management interface
         $vrid = $this->request->getPost('vrid', 'int', 1);
         $priority = $this->request->getPost('priority', 'int', 100);
         $password = $this->request->getPost('password', 'string', '');
 
-        syslog(LOG_DEBUG, "freevrrpd wizard: convertToVip called - interface={$interface} newIp={$newIp} vrid={$vrid}");
+        syslog(LOG_DEBUG, "freevrrpd wizard: convertToVip called - interface={$interface} vrid={$vrid}");
 
         // Input validation
-        if (empty($interface) || empty($newIp)) {
-            syslog(LOG_DEBUG, "freevrrpd wizard: validation failed - interface or newIp empty");
-            return ['status' => 'error', 'message' => 'Interface and new IP are required'];
+        if (empty($interface)) {
+            syslog(LOG_DEBUG, "freevrrpd wizard: validation failed - interface empty");
+            return ['status' => 'error', 'message' => 'Interface is required'];
         }
 
         if ($vrid < 1 || $vrid > 255) {
@@ -1718,7 +2009,7 @@ class WizardController extends ApiControllerBase
         syslog(LOG_DEBUG, "freevrrpd wizard: lock acquired for {$interface}");
 
         try {
-            return $this->executeConvertToVip($interface, $newIp, $newSubnet, $vrid, $priority, $password);
+            return $this->executeConvertToVip($interface, $vrid, $priority, $password);
         } finally {
             $this->releaseWizardLock($lockResult);
             syslog(LOG_DEBUG, "freevrrpd wizard: lock released for {$interface}");
@@ -1728,15 +2019,17 @@ class WizardController extends ApiControllerBase
     /**
      * Execute the convertToVip operation with state tracking.
      *
+     * The wizard removes the IP from the physical interface entirely (not changes it)
+     * and creates an ngeth interface with the VIP. User must have alternate access
+     * (management interface, console, or reconnect via VIP after completion).
+     *
      * @param string $interface Interface name
-     * @param string $newIp New IP address
-     * @param string $newSubnet New subnet mask
      * @param int $vrid VRID number
      * @param int $priority Priority value
      * @param string $password VRRP password
      * @return array Result
      */
-    private function executeConvertToVip($interface, $newIp, $newSubnet, $vrid, $priority, $password)
+    private function executeConvertToVip($interface, $vrid, $priority, $password)
     {
         // Parse request flags
         $forceCleanup = (bool)$this->request->getPost('forceCleanup', 'int', 0);
@@ -1752,7 +2045,7 @@ class WizardController extends ApiControllerBase
         }
 
         // Run preflight (no state file yet)
-        $preflight = $this->runPreflight($interface, $newIp, $vrid);
+        $preflight = $this->runPreflight($interface, $vrid);
         if (!$preflight['valid']) {
             syslog(LOG_DEBUG, "freevrrpd wizard: preflight failed for {$interface}: " . implode(', ', $preflight['errors']));
             return [
@@ -1775,7 +2068,16 @@ class WizardController extends ApiControllerBase
             substr(bin2hex(random_bytes(4)), 0, 8)
         );
 
-        // Initialize state
+        // Initialize state with restructured steps:
+        // 1. vrid_created - Create VRID only (no interface assignment or firewall rules yet)
+        // 2. ip_removed - Remove IP from physical interface entirely
+        // 3. interface_reconfigured - Apply the IP removal
+        // 4. freevrrpd_started - Start freevrrpd
+        // 5. ngeth_discovered - Query ngctl for actual interface name
+        // 6. interface_assigned - Create interface assignment with correct ngeth name
+        // 7. firewall_configured - Create firewall rules
+        // 8. filter_reloaded - Apply firewall rules
+        // 9. dhcp_configured - Handle DHCP
         $state = [
             'version' => 1,
             'interface' => $interface,
@@ -1785,8 +2087,7 @@ class WizardController extends ApiControllerBase
             'error' => null,
             'wizardToken' => $wizardToken,
             'params' => [
-                'newIp' => $newIp,
-                'newSubnet' => $newSubnet,
+                // NOTE: newIp/newSubnet removed - IP is removed entirely, not changed
                 'vrid' => $vrid,
                 'priority' => $priority,
                 'password' => $password
@@ -1797,24 +2098,33 @@ class WizardController extends ApiControllerBase
             ],
             'steps' => [
                 'preflight' => ['state' => 'completed', 'data' => []],
-                'config_committed' => ['state' => 'pending', 'data' => []],
+                'vrid_created' => ['state' => 'pending', 'data' => []],
+                'ip_removed' => ['state' => 'pending', 'data' => []],
                 'interface_reconfigured' => ['state' => 'pending', 'data' => []],
-                'freevrrpd_restarted' => ['state' => 'pending', 'data' => []],
-                'wait_for_ngeth' => ['state' => 'pending', 'data' => ['expectedVip' => $currentIp]],
+                'freevrrpd_started' => ['state' => 'pending', 'data' => []],
+                'ngeth_discovered' => ['state' => 'pending', 'data' => ['expectedVip' => $currentIp]],
+                'interface_assigned' => ['state' => 'pending', 'data' => []],
+                'firewall_configured' => ['state' => 'pending', 'data' => []],
                 'filter_reloaded' => ['state' => 'pending', 'data' => []],
-                'dhcp_restarted' => ['state' => 'pending', 'data' => []]
+                'dhcp_configured' => ['state' => 'pending', 'data' => []]
             ]
         ];
         $this->saveWizardState($state);
 
         try {
-            // Step: config_committed (all config changes, single save)
-            $this->updateStepState($state, 'config_committed', 'in_progress');
-            $configData = $this->commitConfigChanges($state);
-            $this->updateStepState($state, 'config_committed', 'completed', $configData);
-
-            // Step: interface_reconfigured
             $backend = new Backend();
+
+            // Step 1: vrid_created - Create VRID only (no interface assignment or firewall rules)
+            $this->updateStepState($state, 'vrid_created', 'in_progress');
+            $vridData = $this->createVridOnly($state);
+            $this->updateStepState($state, 'vrid_created', 'completed', $vridData);
+
+            // Step 2: ip_removed - Remove IP from physical interface entirely
+            $this->updateStepState($state, 'ip_removed', 'in_progress');
+            $this->removeInterfaceIp($state);
+            $this->updateStepState($state, 'ip_removed', 'completed');
+
+            // Step 3: interface_reconfigured - Apply the IP removal
             $this->updateStepState($state, 'interface_reconfigured', 'in_progress');
             $cmdResult = $this->reconfigureInterface($backend, $interface);
             if (!$cmdResult['okToContinue']) {
@@ -1822,8 +2132,8 @@ class WizardController extends ApiControllerBase
             }
             $this->updateStepState($state, 'interface_reconfigured', 'completed');
 
-            // Step: freevrrpd_restarted
-            $this->updateStepState($state, 'freevrrpd_restarted', 'in_progress');
+            // Step 4: freevrrpd_started - Start freevrrpd
+            $this->updateStepState($state, 'freevrrpd_started', 'in_progress');
             $cmdResult = $this->runConfigdCommand($backend, "template reload OPNsense/Freevrrpd", "Template reload");
             if (!$cmdResult['okToContinue']) {
                 throw new \RuntimeException($cmdResult['error'] ?? 'template reload failed');
@@ -1837,17 +2147,28 @@ class WizardController extends ApiControllerBase
             if (!$statusCheck['running']) {
                 throw new \RuntimeException("freevrrpd restart completed but service not running");
             }
-            $this->updateStepState($state, 'freevrrpd_restarted', 'completed');
+            $this->updateStepState($state, 'freevrrpd_started', 'completed');
 
-            // Step: wait_for_ngeth
-            $this->updateStepState($state, 'wait_for_ngeth', 'in_progress');
-            $ngethDevice = $this->findNgethForVip($currentIp, $state, 10, 2);
+            // Step 5: ngeth_discovered - Query ngctl for actual ngeth name
+            // This is critical: we can't know the ngeth name until freevrrpd creates it
+            $this->updateStepState($state, 'ngeth_discovered', 'in_progress');
+            $ngethDevice = $this->discoverNgethDevice($vrid, $state);
             if (!$ngethDevice) {
-                throw new \Exception("ngeth interface with VIP {$currentIp} not created after 20 seconds");
+                throw new \Exception("ngeth interface for VRID {$vrid} not found after 20 seconds");
             }
-            $this->updateStepState($state, 'wait_for_ngeth', 'completed', ['observedDevice' => $ngethDevice]);
+            $this->updateStepState($state, 'ngeth_discovered', 'completed', ['discoveredNgeth' => $ngethDevice]);
 
-            // Step: filter_reloaded
+            // Step 6: interface_assigned - Create interface assignment with correct ngeth name
+            $this->updateStepState($state, 'interface_assigned', 'in_progress');
+            $ifkey = $this->createInterfaceAssignment($state, $ngethDevice);
+            $this->updateStepState($state, 'interface_assigned', 'completed', ['interfaceAssignmentKey' => $ifkey]);
+
+            // Step 7: firewall_configured - Create firewall rules
+            $this->updateStepState($state, 'firewall_configured', 'in_progress');
+            $this->createFirewallRulesForNgeth($state, $ngethDevice, $ifkey);
+            $this->updateStepState($state, 'firewall_configured', 'completed');
+
+            // Step 8: filter_reloaded - Apply firewall rules
             $this->updateStepState($state, 'filter_reloaded', 'in_progress');
             $cmdResult = $this->runConfigdCommand($backend, "filter reload", "Filter reload");
             if (!$cmdResult['okToContinue']) {
@@ -1855,9 +2176,11 @@ class WizardController extends ApiControllerBase
             }
             $this->updateStepState($state, 'filter_reloaded', 'completed');
 
-            // Step: dhcp_restarted (if DHCP was modified)
-            if (!empty($configData['dhcp']['modified'])) {
-                $this->updateStepState($state, 'dhcp_restarted', 'in_progress');
+            // Step 9: dhcp_configured - Handle DHCP (disable on physical interface)
+            $dhcpNeedsModification = $this->willModifyDhcp($interface);
+            if ($dhcpNeedsModification) {
+                $this->updateStepState($state, 'dhcp_configured', 'in_progress');
+                $dhcpData = $this->configureDhcpForVrrp($state);
                 $cmdResult = $this->runConfigdCommand($backend, "template reload OPNsense/Dnsmasq", "Dnsmasq template reload");
                 if (!$cmdResult['okToContinue']) {
                     throw new \RuntimeException($cmdResult['error'] ?? 'dnsmasq template reload failed');
@@ -1870,12 +2193,17 @@ class WizardController extends ApiControllerBase
                 if (!$statusCheck['running']) {
                     throw new \RuntimeException("dnsmasq restart completed but service not running");
                 }
-                $this->updateStepState($state, 'dhcp_restarted', 'completed');
+                $this->updateStepState($state, 'dhcp_configured', 'completed', $dhcpData);
             } else {
-                $this->updateStepState($state, 'dhcp_restarted', 'skipped');
+                $this->updateStepState($state, 'dhcp_configured', 'skipped');
             }
 
             // Post-completion health verification
+            // Collect step data for health check
+            $configData = [
+                'vridUuid' => $vridData['vridUuid'] ?? null,
+                'dhcp' => ['modified' => $dhcpNeedsModification]
+            ];
             $healthCheck = $this->verifyRuntimeHealth($ngethDevice, $currentIp, $configData, $backend);
 
             if (!$healthCheck['healthy']) {
@@ -1887,9 +2215,8 @@ class WizardController extends ApiControllerBase
                     'status' => 'warning',
                     'message' => 'Configuration applied but runtime health check failed. ' .
                                 'The system may need manual verification or service restart.',
-                    'vridUuid' => $configData['vridUuid'],
+                    'vridUuid' => $vridData['vridUuid'],
                     'ngethDevice' => $ngethDevice,
-                    'newInterfaceIp' => $newIp . '/' . $newSubnet,
                     'vipAddress' => $currentIp . '/' . $currentSubnet,
                     'healthIssues' => $healthCheck['issues'],
                     'repairHint' => 'Try: configctl freevrrpd restart && configctl filter reload'
@@ -1904,11 +2231,11 @@ class WizardController extends ApiControllerBase
             syslog(LOG_INFO, "freevrrpd wizard: convertToVip completed successfully for {$interface}");
             return [
                 'status' => 'ok',
-                'message' => 'Successfully converted interface IP to VRRP VIP',
-                'vridUuid' => $configData['vridUuid'],
+                'message' => 'Successfully converted interface IP to VRRP VIP. Physical interface IP removed.',
+                'vridUuid' => $vridData['vridUuid'],
                 'ngethDevice' => $ngethDevice,
-                'newInterfaceIp' => $newIp . '/' . $newSubnet,
-                'vipAddress' => $currentIp . '/' . $currentSubnet
+                'vipAddress' => $currentIp . '/' . $currentSubnet,
+                'note' => 'Physical interface no longer has an IP in this subnet. Reconnect via VIP or management interface.'
             ];
 
         } catch (\Exception $e) {
