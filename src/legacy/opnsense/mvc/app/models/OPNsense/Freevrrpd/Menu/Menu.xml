@@ -1,5 +1,0 @@
-<menu>
-    <Services order="30">
-        <Freevrrpd VisibleName="FreeVRRPd" url="/ui/freevrrpd/" order="100"/>
-    </Services>
-</menu>
