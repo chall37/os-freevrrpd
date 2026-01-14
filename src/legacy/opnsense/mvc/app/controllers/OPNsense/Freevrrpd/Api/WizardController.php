@@ -2131,6 +2131,11 @@ class WizardController extends ApiControllerBase
             // Since we set ipaddr to empty/none, we must call interface_reset with the
             // OLD config first (where ipaddr WAS set) to flush the existing IP.
             // This mirrors what the UI does in interfaces.php.
+            //
+            // Legacy interfaces.inc functions need the $config global as array (not MVC object).
+            // config.inc sets global $config = parse_config() which returns the array.
+            require_once '/usr/local/etc/inc/config.inc';
+            require_once '/usr/local/etc/inc/util.inc';
             require_once '/usr/local/etc/inc/interfaces.inc';
 
             $configObj = Config::getInstance()->object();
@@ -2146,7 +2151,14 @@ class WizardController extends ApiControllerBase
             ];
 
             // Call interface_reset with old config and suspend=false to flush the IP
-            interface_reset($interface, $oldConfig, false);
+            syslog(LOG_NOTICE, "freevrrpd wizard: calling interface_reset for $interface ($realif)");
+            try {
+                interface_reset($interface, $oldConfig, false);
+                syslog(LOG_NOTICE, "freevrrpd wizard: interface_reset completed for $interface");
+            } catch (\Throwable $e) {
+                syslog(LOG_ERR, "freevrrpd wizard: interface_reset failed: " . $e->getMessage());
+                throw $e;
+            }
 
             // Now apply the new config via configd
             $cmdResult = $this->reconfigureInterface($backend, $interface);
