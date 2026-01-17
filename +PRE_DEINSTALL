@@ -1,7 +1,52 @@
 #!/bin/sh
 
-# Stop service if running
+# FreeVRRPd Plugin - Pre-deinstall script
+# Reverts core patches and cleans up
+
+PATCHER="/usr/local/opnsense/scripts/OPNsense/Freevrrpd/patch_core.php"
+
+echo "FreeVRRPd: Stopping service..."
 /usr/local/sbin/configctl freevrrpd stop 2>/dev/null || true
 
-# Remove bundled freevrrpd package
-/usr/sbin/pkg delete -y freevrrpd 2>/dev/null || true
+# Remove daemon package unless told to keep it
+if [ -z "${FREEVRRPD_KEEP_DAEMON}" ]; then
+    echo "FreeVRRPd: Removing daemon package..."
+    if pkg info -e freevrrpd >/dev/null 2>&1; then
+        pkg delete -y freevrrpd
+    fi
+else
+    echo "FreeVRRPd: Keeping daemon package (FREEVRRPD_KEEP_DAEMON set)"
+fi
+
+# Revert core patches
+if [ -f "$PATCHER" ]; then
+    echo "FreeVRRPd: Reverting core patches..."
+    php "$PATCHER" --revert
+else
+    # Fallback: restore from backups manually if patcher is gone
+    echo "FreeVRRPd: Patcher not found, restoring from backups..."
+
+    for file in \
+        "/usr/local/opnsense/mvc/app/models/OPNsense/Interfaces/Vip.xml" \
+        "/usr/local/etc/inc/interfaces.inc" \
+        "/usr/local/opnsense/scripts/interfaces/reconfigure_vips.php" \
+        "/usr/local/opnsense/mvc/app/controllers/OPNsense/Interfaces/Api/VipSettingsController.php" \
+        "/usr/local/opnsense/mvc/app/controllers/OPNsense/Interfaces/forms/dialogVip.xml" \
+        "/usr/local/opnsense/mvc/app/views/OPNsense/Interface/vip.volt"
+    do
+        backup="${file}.freevrrpd.bak"
+        if [ -f "$backup" ]; then
+            echo "  Restoring $(basename "$file")..."
+            mv "$backup" "$file"
+        fi
+    done
+fi
+
+# Clean up state directory
+rm -rf /var/db/freevrrpd
+
+# Restart configd to reload PHP includes after reverting patches
+echo "FreeVRRPd: Restarting configd..."
+service configd restart
+
+echo "FreeVRRPd: Uninstallation complete."

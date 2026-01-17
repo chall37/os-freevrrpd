@@ -1,12 +1,42 @@
 #!/bin/sh
 
-# Install bundled freevrrpd package
-if [ -f /usr/local/share/freevrrpd/freevrrpd.pkg ]; then
-    /usr/sbin/pkg add -f /usr/local/share/freevrrpd/freevrrpd.pkg
+# FreeVRRPd Plugin - Post-install script
+# Patches OPNsense core to support VRRP VIP mode
+
+set -e
+
+PATCHER="/usr/local/opnsense/scripts/OPNsense/Freevrrpd/patch_core.php"
+
+# Apply core patches using PHP patcher
+if [ -x "$PATCHER" ] || [ -f "$PATCHER" ]; then
+    echo "FreeVRRPd: Applying core patches..."
+    php "$PATCHER" --apply
+else
+    echo "FreeVRRPd: ERROR - Patcher script not found at $PATCHER"
+    exit 1
 fi
 
-# Create state directory for wizard
-# The web server (www user) needs write access for state/lock files
+# Load required kernel modules
+echo "FreeVRRPd: Loading kernel modules..."
+/sbin/kldload ng_ether 2>/dev/null || true
+/sbin/kldload ng_bridge 2>/dev/null || true
+/sbin/kldload ng_socket 2>/dev/null || true
+
+# Ensure freevrrpd daemon is installed
+if [ ! -x /usr/local/sbin/freevrrpd ]; then
+    echo "FreeVRRPd: Installing daemon..."
+    if [ -f /usr/local/share/freevrrpd/freevrrpd.pkg ]; then
+        pkg add -f /usr/local/share/freevrrpd/freevrrpd.pkg
+    else
+        echo "FreeVRRPd: WARNING - Bundled daemon package not found"
+        echo "  Install freevrrpd manually or place package at:"
+        echo "  /usr/local/share/freevrrpd/freevrrpd.pkg"
+    fi
+fi
+
+# Create state directory
 mkdir -p /var/db/freevrrpd
 chown www:wheel /var/db/freevrrpd
 chmod 750 /var/db/freevrrpd
+
+echo "FreeVRRPd: Installation complete."
