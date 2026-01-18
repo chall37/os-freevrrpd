@@ -19,13 +19,34 @@ This plugin integrates VRRP as a first-class VIP type in OPNsense, alongside the
 - OPNsense 25.1 or later
 - freevrrpd daemon (patched version with proper restart handling)
 
+## Building
+
+The plugin embeds the freevrrpd daemon package. Build requires a FreeBSD environment.
+
+```bash
+# Initialize submodule
+git submodule update --init
+
+# Build freevrrpd on FreeBSD, then build plugin
+./build.sh
+
+# Or if you have a pre-built freevrrpd.pkg:
+cp /path/to/freevrrpd.pkg src/share/freevrrpd/
+./build.sh plugin-only
+```
+
 ## Installation
 
 ```bash
 pkg add os-freevrrpd-<version>.pkg
 ```
 
-The plugin patches OPNsense core files at install time to add VRRP support. All patches are reverted on uninstall.
+The plugin:
+1. Installs the embedded freevrrpd daemon
+2. Patches OPNsense core files to add VRRP support
+3. Registers service hooks and firewall anchor
+
+All patches are reverted on uninstall.
 
 ## Configuration
 
@@ -72,18 +93,24 @@ In **Services > DHCPv4 > [Interface]**, set:
 ## Files
 
 ```
+build.sh                          # Build script
+freevrrpd/                        # freevrrpd daemon submodule
++POST_INSTALL                     # Plugin post-install script
++PRE_DEINSTALL                    # Plugin pre-deinstall script
 src/
   etc/inc/plugins.inc.d/
-    freevrrpd.inc               # Service hooks and VIP lifecycle
+    freevrrpd.inc                 # Service hooks and VIP lifecycle
   opnsense/
     scripts/OPNsense/Freevrrpd/
-      patch_core.php            # Core file patcher (install/uninstall)
+      patch_core.php              # Core file patcher (install/uninstall)
     service/
       conf/actions.d/
-        actions_freevrrpd.conf  # configd actions
+        actions_freevrrpd.conf    # configd actions
       templates/OPNsense/Freevrrpd/
-        freevrrpd.conf          # Daemon config template
-        freevrrpd.pf.conf       # PF rules template
+        freevrrpd.conf            # Daemon config template
+        freevrrpd.pf.conf         # PF rules template
+  share/freevrrpd/
+    freevrrpd.pkg                 # Embedded daemon (built)
 ```
 
 ## License

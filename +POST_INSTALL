@@ -16,6 +16,10 @@ else
     exit 1
 fi
 
+# Restart configd to pick up new actions and PHP changes
+echo "FreeVRRPd: Restarting configd..."
+service configd restart
+
 # Load required kernel modules
 echo "FreeVRRPd: Loading kernel modules..."
 /sbin/kldload ng_ether 2>/dev/null || true
