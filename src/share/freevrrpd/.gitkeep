@@ -1,2 +1,0 @@
-# This directory holds freevrrpd.pkg during build
-# The package is installed by +POST_INSTALL after the plugin is installed

@@ -1,0 +1,3 @@
+[submodule "freevrrpd"]
+	path = freevrrpd
+	url = https://github.com/chall37/FreeVRRPd.git
