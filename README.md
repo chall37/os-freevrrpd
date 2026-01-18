@@ -21,15 +21,15 @@ This plugin integrates VRRP as a first-class VIP type in OPNsense, alongside the
 
 ## Building
 
-Requires FreeBSD and the OPNsense plugins repository.
+Requires FreeBSD with ports tree and the OPNsense plugins repository.
 
 ```bash
 # Clone plugins repo and add this plugin
 git clone https://github.com/opnsense/plugins.git
 cd plugins/sysutils
-git clone --recurse-submodules https://github.com/chall37/os-freevrrpd.git
+git clone https://github.com/chall37/os-freevrrpd.git
 
-# Build freevrrpd daemon and plugin package
+# Build freevrrpd package (from port/) and plugin package
 cd os-freevrrpd
 ./build.sh
 
@@ -37,6 +37,10 @@ cd os-freevrrpd
 cp /path/to/freevrrpd.pkg src/share/freevrrpd/
 ./build.sh plugin-only
 ```
+
+The `port/` directory contains a FreeBSD port that builds freevrrpd from
+the [chall37/FreeVRRPd](https://github.com/chall37/FreeVRRPd) fork, which
+includes fixes for proper daemon restart handling.
 
 ## Installation
 
@@ -97,7 +101,7 @@ In **Services > DHCPv4 > [Interface]**, set:
 
 ```
 build.sh                          # Build script
-freevrrpd/                        # freevrrpd daemon submodule
+port/                             # FreeBSD port for freevrrpd (chall37 fork)
 +POST_INSTALL                     # Plugin post-install script
 +PRE_DEINSTALL                    # Plugin pre-deinstall script
 src/

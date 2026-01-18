@@ -3,7 +3,7 @@
 # Build script for os-freevrrpd plugin
 #
 # This script builds:
-#   1. freevrrpd daemon from submodule (requires FreeBSD build environment)
+#   1. freevrrpd daemon package from port (requires FreeBSD + ports tree)
 #   2. The plugin package with freevrrpd.pkg embedded
 #
 # Usage:
@@ -14,7 +14,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-FREEVRRPD_DIR="$SCRIPT_DIR/freevrrpd"
+PORT_DIR="$SCRIPT_DIR/port"
 EMBED_DIR="$SCRIPT_DIR/src/share/freevrrpd"
 FREEVRRPD_PKG="$EMBED_DIR/freevrrpd.pkg"
 
@@ -37,47 +37,44 @@ error() {
     exit 1
 }
 
-# Ensure submodule is initialized
-if [ ! -f "$FREEVRRPD_DIR/Makefile" ]; then
-    info "Initializing freevrrpd submodule..."
-    git submodule update --init --recursive
-fi
-
 # Build freevrrpd unless plugin-only mode
 if [ "$1" != "plugin-only" ]; then
-    info "Building freevrrpd daemon..."
+    info "Building freevrrpd package..."
 
     # Check if we're on FreeBSD
     if [ "$(uname)" != "FreeBSD" ]; then
-        warn "Not on FreeBSD - cannot build freevrrpd natively"
-        warn "Options:"
-        warn "  1. Build on a FreeBSD system and copy freevrrpd.pkg here"
-        warn "  2. Use './build.sh plugin-only' if you already have freevrrpd.pkg"
-
-        if [ -f "$FREEVRRPD_PKG" ]; then
-            warn "Found existing $FREEVRRPD_PKG - continuing with plugin-only build"
-        else
-            error "No freevrrpd.pkg found. Build on FreeBSD first or provide pre-built package."
-        fi
-    else
-        # Build freevrrpd on FreeBSD
-        cd "$FREEVRRPD_DIR"
-        make clean || true
-        make
-
-        # Create package
-        # TODO: This needs the freevrrpd Makefile to support 'make package'
-        # For now, assume it creates freevrrpd.pkg
-        if [ -f "freevrrpd.pkg" ]; then
-            mkdir -p "$EMBED_DIR"
-            cp freevrrpd.pkg "$FREEVRRPD_PKG"
-            info "freevrrpd.pkg copied to $EMBED_DIR"
-        else
-            error "freevrrpd build did not produce freevrrpd.pkg"
-        fi
-
-        cd "$SCRIPT_DIR"
+        error "Must build on FreeBSD. Use './build.sh plugin-only' with pre-built freevrrpd.pkg"
     fi
+
+    # Check for ports tree
+    if [ ! -f "/usr/ports/Mk/bsd.port.mk" ]; then
+        error "FreeBSD ports tree not found at /usr/ports. Install with: portsnap fetch extract"
+    fi
+
+    # Copy our port to a temp location in /usr/ports
+    TEMP_PORT="/usr/ports/net/freevrrpd-chall37"
+    info "Installing port to $TEMP_PORT..."
+    rm -rf "$TEMP_PORT"
+    cp -R "$PORT_DIR" "$TEMP_PORT"
+
+    # Build package
+    cd "$TEMP_PORT"
+    make clean
+    make package
+
+    # Find and copy the built package
+    PKG_FILE=$(find work/pkg -name "*.pkg" 2>/dev/null | head -1)
+    if [ -z "$PKG_FILE" ]; then
+        error "Package build failed - no .pkg file found"
+    fi
+
+    mkdir -p "$EMBED_DIR"
+    cp "$PKG_FILE" "$FREEVRRPD_PKG"
+    info "Package copied to $FREEVRRPD_PKG"
+
+    # Cleanup
+    make clean
+    cd "$SCRIPT_DIR"
 fi
 
 # Verify freevrrpd.pkg exists

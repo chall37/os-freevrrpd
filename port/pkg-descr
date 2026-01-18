@@ -1,0 +1,15 @@
+freevrrpd is a VRRP (Virtual Router Redundancy Protocol) implementation
+daemon under FreeBSD. RFC 2338 compliant.
+
+This is the chall37 fork with fixes for proper daemon restart handling
+(clean netgraph teardown). Upstream PR pending.
+
+Features:
+* Multi-VRID support
+* Monitored circuits and VRID dependencies
+* Plain text password authentication
+* VLAN support
+* Netgraph-based virtual interfaces
+
+Fork: https://github.com/chall37/FreeVRRPd
+Upstream: https://github.com/ocochard/FreeVRRPd
