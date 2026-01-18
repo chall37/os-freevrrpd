@@ -35,7 +35,8 @@ cd os-freevrrpd
 ```
 
 The freevrrpd daemon is built from the [chall37/FreeVRRPd](https://github.com/chall37/FreeVRRPd)
-submodule, which includes fixes for proper daemon restart handling.
+submodule, which includes fixes for proper daemon restart handling. This will be
+switched to upstream once the fixes are merged.
 
 ## Installation
 
