@@ -62,8 +62,8 @@ if [ "$1" != "plugin-only" ]; then
     make clean
     make package
 
-    # Find and copy the built package
-    PKG_FILE=$(find work/pkg -name "*.pkg" 2>/dev/null | head -1)
+    # Find and copy the built package (ports puts it in /usr/obj)
+    PKG_FILE=$(find /usr/obj/usr/ports/net/freevrrpd-chall37 -name "*.pkg" 2>/dev/null | head -1)
     if [ -z "$PKG_FILE" ]; then
         error "Package build failed - no .pkg file found"
     fi
