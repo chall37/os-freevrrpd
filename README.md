@@ -21,16 +21,19 @@ This plugin integrates VRRP as a first-class VIP type in OPNsense, alongside the
 
 ## Building
 
-The plugin embeds the freevrrpd daemon package. Build requires a FreeBSD environment.
+Requires FreeBSD and the OPNsense plugins repository.
 
 ```bash
-# Initialize submodule
-git submodule update --init
+# Clone plugins repo and add this plugin
+git clone https://github.com/opnsense/plugins.git
+cd plugins/sysutils
+git clone --recurse-submodules https://github.com/chall37/os-freevrrpd.git
 
-# Build freevrrpd on FreeBSD, then build plugin
+# Build freevrrpd daemon and plugin package
+cd os-freevrrpd
 ./build.sh
 
-# Or if you have a pre-built freevrrpd.pkg:
+# Or with pre-built freevrrpd.pkg:
 cp /path/to/freevrrpd.pkg src/share/freevrrpd/
 ./build.sh plugin-only
 ```
