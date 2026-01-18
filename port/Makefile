@@ -1,6 +1,5 @@
 PORTNAME=	freevrrpd
-PORTVERSION=	1.2
-PORTREVISION=	2
+PORTVERSION=	1.2.2
 CATEGORIES=	net
 
 MAINTAINER=	chall37@users.noreply.github.com
