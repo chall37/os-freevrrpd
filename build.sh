@@ -90,55 +90,12 @@ info "freevrrpd.pkg ready: $(ls -lh "$FREEVRRPD_PKG" | awk '{print $5}')"
 # Build plugin package
 info "Building os-freevrrpd plugin..."
 
-# Check if we're in the plugins repo structure
-if [ -f "../../Mk/plugins.mk" ]; then
-    info "Building with OPNsense plugins.mk..."
-    make package
-else
-    warn "Not in OPNsense plugins repo structure"
-    warn "Creating standalone package..."
-
-    # Standalone package creation
-    PLUGIN_NAME="os-freevrrpd"
-    PLUGIN_VERSION=$(grep 'PLUGIN_VERSION=' Makefile | cut -d= -f2 | tr -d '[:space:]')
-    PLUGIN_REVISION=$(grep 'PLUGIN_REVISION=' Makefile | cut -d= -f2 | tr -d '[:space:]')
-    PKG_NAME="${PLUGIN_NAME}-${PLUGIN_VERSION}_${PLUGIN_REVISION}.pkg"
-
-    # Create staging directory
-    STAGING="$SCRIPT_DIR/.staging"
-    rm -rf "$STAGING"
-    mkdir -p "$STAGING"
-
-    # Copy plugin files
-    cp -R src/* "$STAGING/"
-
-    # Copy install scripts
-    mkdir -p "$STAGING/+SCRIPTS"
-    cp +POST_INSTALL "$STAGING/+SCRIPTS/" 2>/dev/null || true
-    cp +POST_DEINSTALL "$STAGING/+SCRIPTS/" 2>/dev/null || true
-
-    # Create +MANIFEST
-    cat > "$STAGING/+MANIFEST" << EOF
-name: ${PLUGIN_NAME}
-version: ${PLUGIN_VERSION}_${PLUGIN_REVISION}
-origin: opnsense/${PLUGIN_NAME}
-comment: FreeVRRPd - RFC 2338 VRRP Implementation
-maintainer: chall37@users.noreply.github.com
-www: https://github.com/chall37/os-freevrrpd
-prefix: /usr/local
-EOF
-
-    # Build with pkg create
-    if command -v pkg >/dev/null 2>&1; then
-        cd "$STAGING"
-        pkg create -M +MANIFEST -r . -o "$SCRIPT_DIR"
-        cd "$SCRIPT_DIR"
-        info "Package created: $PKG_NAME"
-    else
-        error "pkg tool not available - cannot create package on this system"
-    fi
-
-    rm -rf "$STAGING"
+# Require OPNsense plugins repo structure
+if [ ! -f "../../Mk/plugins.mk" ]; then
+    error "Must be run from within OPNsense plugins repo (expecting ../../Mk/plugins.mk)"
 fi
+
+info "Building with OPNsense plugins.mk..."
+make package
 
 info "Build complete!"
